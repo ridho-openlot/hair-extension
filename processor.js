@@ -1,10 +1,15 @@
 import { FilesetResolver, ImageSegmenter, FaceLandmarker } from './vendor/vision_bundle.mjs';
-import { Hair3DRenderer, computeHeadPose } from './hair3d.js';
+import { Hair3DRenderer, measureHeadPose, PoseSmoother } from './hair3d.js';
 import { AnimeHair3DRenderer } from './animeHair3d.js';
 
 const SEG_MAX_DIM = 320;
 const FULL_BLEND_STRENGTH = 0.94;
 const UNDERLAY_BLEND_STRENGTH = 0.85;
+// How much of each new segmentation frame to take (the rest comes from the
+// previous frames). Lower = steadier masks but more trailing on fast moves.
+const MASK_SMOOTHING = 0.55;
+// Feathering applied to the low-resolution masks before they are scaled up.
+const MASK_BLUR_PX = 0.8;
 
 const frameCanvas = new OffscreenCanvas(1, 1);
 const frameCtx = frameCanvas.getContext('2d', { willReadFrequently: true });
@@ -14,6 +19,8 @@ const alphaCanvas = new OffscreenCanvas(1, 1);
 const alphaCtx = alphaCanvas.getContext('2d', { willReadFrequently: true });
 const overlayCanvas = new OffscreenCanvas(1, 1);
 const overlayCtx = overlayCanvas.getContext('2d');
+const blurCanvas = new OffscreenCanvas(1, 1);
+const blurCtx = blurCanvas.getContext('2d');
 
 let segmenter = null;
 let faceLandmarker = null;
@@ -22,6 +29,8 @@ let animeRenderer = null;
 let hairCategoryIndex = 1;
 let occluderCategories = new Set([3]);
 let lastTimestamp = 0;
+const poseSmoother = new PoseSmoother();
+const maskHistory = { hair: null, occluders: null };
 
 function resizeCanvas(canvas, width, height) {
   if (canvas.width !== width || canvas.height !== height) {
@@ -53,8 +62,9 @@ function createSegmenterOptions(delegate) {
       delegate,
     },
     runningMode: 'VIDEO',
-    outputCategoryMask: true,
-    outputConfidenceMasks: false,
+    // Soft per-pixel scores give smooth hairlines instead of stair-stepped edges.
+    outputCategoryMask: false,
+    outputConfidenceMasks: true,
   };
 }
 
@@ -135,20 +145,51 @@ async function init() {
   );
 }
 
-function extractMasks(result) {
-  const categoryMask = result.categoryMask;
-  if (!categoryMask) return null;
-  const width = categoryMask.width;
-  const height = categoryMask.height;
-  const categories = categoryMask.getAsUint8Array();
-  const hair = new Uint8Array(width * height);
-  const occluders = new Uint8Array(width * height);
-  for (let i = 0; i < categories.length; i++) {
-    const category = categories[i];
-    if (category === hairCategoryIndex) hair[i] = 255;
-    else if (occluderCategories.has(category)) occluders[i] = 255;
+// Blends this frame's mask into the running average so edges stop flickering.
+function smoothMask(key, current) {
+  const previous = maskHistory[key];
+  if (!previous || previous.length !== current.length) {
+    maskHistory[key] = current;
+    return current;
   }
-  return { width, height, hair, occluders };
+  for (let i = 0; i < current.length; i++) {
+    previous[i] += (current[i] - previous[i]) * MASK_SMOOTHING;
+  }
+  return previous;
+}
+
+function toAlpha(values) {
+  const alpha = new Uint8Array(values.length);
+  for (let i = 0; i < values.length; i++) {
+    alpha[i] = Math.max(0, Math.min(255, Math.round(values[i] * 255)));
+  }
+  return alpha;
+}
+
+function extractMasks(result) {
+  const masks = result.confidenceMasks;
+  if (!masks || !masks.length) return null;
+  const hairMask = masks[hairCategoryIndex];
+  if (!hairMask) return null;
+  const width = hairMask.width;
+  const height = hairMask.height;
+  const hairRaw = Float32Array.from(hairMask.getAsFloat32Array());
+  const occluderRaw = new Float32Array(width * height);
+  for (const index of occluderCategories) {
+    const mask = masks[index];
+    if (!mask) continue;
+    const values = mask.getAsFloat32Array();
+    for (let i = 0; i < occluderRaw.length; i++) occluderRaw[i] += values[i];
+  }
+  for (let i = 0; i < occluderRaw.length; i++) {
+    if (occluderRaw[i] > 1) occluderRaw[i] = 1;
+  }
+  return {
+    width,
+    height,
+    hair: toAlpha(smoothMask('hair', hairRaw)),
+    occluders: toAlpha(smoothMask('occluders', occluderRaw)),
+  };
 }
 
 function closeResultMasks(result) {
@@ -203,18 +244,7 @@ function paletteColor(t) {
 }
 
 function applyHairColor(width, height, mask, blendStrength, palette = paletteColor) {
-  resizeCanvas(maskCanvas, mask.width, mask.height);
-  const maskImage = maskCtx.createImageData(mask.width, mask.height);
-  for (let i = 0, p = 3; i < mask.alpha.length; i++, p += 4) {
-    if (mask.alpha[i]) maskImage.data[p] = 255;
-  }
-  maskCtx.putImageData(maskImage, 0, 0);
-
-  resizeCanvas(alphaCanvas, width, height);
-  alphaCtx.clearRect(0, 0, width, height);
-  alphaCtx.imageSmoothingEnabled = true;
-  alphaCtx.imageSmoothingQuality = 'high';
-  alphaCtx.drawImage(maskCanvas, 0, 0, width, height);
+  drawMaskToAlphaCanvas(mask, width, height);
   const alphaData = alphaCtx.getImageData(0, 0, width, height).data;
 
   const frameImage = frameCtx.getImageData(0, 0, width, height);
@@ -236,22 +266,34 @@ function applyHairColor(width, height, mask, blendStrength, palette = paletteCol
   frameCtx.putImageData(frameImage, 0, 0);
 }
 
+// Draws a soft mask (0-255 per pixel) into alphaCanvas at frame size: feathered
+// at low resolution (cheap), then smoothly scaled up.
 function drawMaskToAlphaCanvas(mask, width, height) {
   resizeCanvas(maskCanvas, mask.width, mask.height);
   const maskImage = maskCtx.createImageData(mask.width, mask.height);
   for (let i = 0, p = 3; i < mask.alpha.length; i++, p += 4) {
-    if (mask.alpha[i]) maskImage.data[p] = 255;
+    maskImage.data[p] = mask.alpha[i];
   }
   maskCtx.putImageData(maskImage, 0, 0);
+
+  resizeCanvas(blurCanvas, mask.width, mask.height);
+  blurCtx.clearRect(0, 0, mask.width, mask.height);
+  blurCtx.filter = `blur(${MASK_BLUR_PX}px)`;
+  blurCtx.drawImage(maskCanvas, 0, 0);
+  blurCtx.filter = 'none';
 
   resizeCanvas(alphaCanvas, width, height);
   alphaCtx.clearRect(0, 0, width, height);
   alphaCtx.imageSmoothingEnabled = true;
   alphaCtx.imageSmoothingQuality = 'high';
-  alphaCtx.drawImage(maskCanvas, 0, 0, width, height);
+  alphaCtx.drawImage(blurCanvas, 0, 0, width, height);
 }
 
 function composite3DHair(width, height, glCanvas, occluders) {
+  if (!occluders) {
+    frameCtx.drawImage(glCanvas, 0, 0, width, height);
+    return;
+  }
   drawMaskToAlphaCanvas(
     { width: occluders.width, height: occluders.height, alpha: occluders.occluders },
     width,
@@ -309,12 +351,21 @@ async function processFrame(bitmap, hairStyle) {
   const useAnime = hairStyle === 'anime';
   const renderer = useAnime ? animeRenderer : hairRenderer;
 
+  // Smoothed pose (shared by both hair styles); when the face is briefly lost the
+  // last pose is held and the hair fades out.
   let pose = null;
-  if (faceLandmarks && renderer) {
+  let hairOpacity = 0;
+  if (renderer) {
+    let raw = null;
     try {
-      pose = computeHeadPose(faceLandmarks, width, height);
+      raw = faceLandmarks ? measureHeadPose(faceLandmarks, width, height) : null;
     } catch (_) {
-      pose = null;
+      raw = null;
+    }
+    const smoothed = poseSmoother.update(raw, width, height, timestamp);
+    if (smoothed) {
+      pose = smoothed.pose;
+      hairOpacity = smoothed.opacity;
     }
   }
 
@@ -328,15 +379,18 @@ async function processFrame(bitmap, hairStyle) {
           width,
           height,
           { width: masks.width, height: masks.height, alpha: masks.hair },
-          UNDERLAY_BLEND_STRENGTH,
+          UNDERLAY_BLEND_STRENGTH * hairOpacity,
           silverPaletteColor
         );
       }
       try {
         const glCanvas = animeRenderer.render(width, height, pose);
+        frameCtx.globalAlpha = hairOpacity;
         frameCtx.drawImage(glCanvas, 0, 0, width, height);
       } catch (error) {
         console.warn('[Cam Filter] Anime hair rendering failed.', error);
+      } finally {
+        frameCtx.globalAlpha = 1;
       }
     }
     return frameCanvas.transferToImageBitmap();
@@ -347,13 +401,14 @@ async function processFrame(bitmap, hairStyle) {
       width,
       height,
       { width: masks.width, height: masks.height, alpha: masks.hair },
-      pose ? UNDERLAY_BLEND_STRENGTH : FULL_BLEND_STRENGTH
+      // Blend toward the underlay strength as the 3D hair fades in.
+      FULL_BLEND_STRENGTH + (UNDERLAY_BLEND_STRENGTH - FULL_BLEND_STRENGTH) * hairOpacity
     );
   }
 
   if (pose) {
     try {
-      const glCanvas = hairRenderer.render(width, height, pose);
+      const glCanvas = hairRenderer.render(width, height, pose, hairOpacity);
       composite3DHair(width, height, glCanvas, masks);
     } catch (error) {
       console.warn('[Cam Filter] 3D hair rendering failed; using color filter.', error);
