@@ -1,7 +1,14 @@
-// Renders the hair meshes from anime_hair_19.glb (face/eye meshes are excluded).
+// Renders the hair meshes from anime_hair_19.glb. The model's head mesh is drawn
+// depth-only, so hair strands behind the head are hidden instead of covering the
+// face. Eye, eyebrow and eyelash meshes are not used.
 const MODEL_SCALE = 3.5;
 const MODEL_CENTER = [0, 1.7936, -0.06];
-const HAIR_MESH_PREFIX = 'Front_parts';
+// Mesh names in anime_hair_19.glb: Front_parts13_* are hair strands,
+// Front_parts14_78 is the head/face.
+const HAIR_MESH_PREFIX = 'Front_parts13';
+const HEAD_MESH_PREFIX = 'Front_parts14';
+// Shrink the head occluder slightly so hair lying on the scalp is never hidden by it.
+const HEAD_OCCLUDER_SCALE = 0.97;
 
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
@@ -137,9 +144,7 @@ function parseGlb(buffer) {
   return { json, bin };
 }
 
-function buildAnimeHairMesh(buffer) {
-  const { json, bin } = parseGlb(buffer);
-  const meshMatrices = collectMeshMatrices(json);
+function buildMesh(json, bin, meshMatrices, namePrefix, shrink = 1) {
   const positions = [];
   const normals = [];
   const colors = [];
@@ -148,7 +153,7 @@ function buildAnimeHairMesh(buffer) {
 
   for (const [meshIndex, matrix] of meshMatrices) {
     const mesh = json.meshes?.[meshIndex];
-    if (!mesh || !(mesh.name || '').startsWith(HAIR_MESH_PREFIX)) continue;
+    if (!mesh || !(mesh.name || '').startsWith(namePrefix)) continue;
     const primitive = mesh.primitives?.[0];
     const attributes = primitive?.attributes;
     if (!primitive || !attributes || attributes.POSITION === undefined || attributes.NORMAL === undefined) {
@@ -176,9 +181,9 @@ function buildAnimeHairMesh(buffer) {
       const wy = matrix[1] * px + matrix[5] * py + matrix[9] * pz + matrix[13];
       const wz = matrix[2] * px + matrix[6] * py + matrix[10] * pz + matrix[14];
       positions.push(
-        (wx - MODEL_CENTER[0]) * MODEL_SCALE,
-        (wy - MODEL_CENTER[1]) * MODEL_SCALE,
-        (wz - MODEL_CENTER[2]) * MODEL_SCALE
+        (wx - MODEL_CENTER[0]) * MODEL_SCALE * shrink,
+        (wy - MODEL_CENTER[1]) * MODEL_SCALE * shrink,
+        (wz - MODEL_CENTER[2]) * MODEL_SCALE * shrink
       );
 
       const nx = nor[i * 3];
@@ -200,7 +205,7 @@ function buildAnimeHairMesh(buffer) {
     vertexOffset += count;
   }
 
-  if (!vertexOffset) throw new Error('No hair meshes found in GLB');
+  if (!vertexOffset) return null;
   const useShort = vertexOffset <= 65535;
   return {
     positions: new Float32Array(positions),
@@ -209,6 +214,15 @@ function buildAnimeHairMesh(buffer) {
     indices: useShort ? new Uint16Array(indices) : new Uint32Array(indices),
     unsignedInt: !useShort,
   };
+}
+
+function buildAnimeHairMeshes(buffer) {
+  const { json, bin } = parseGlb(buffer);
+  const meshMatrices = collectMeshMatrices(json);
+  const hair = buildMesh(json, bin, meshMatrices, HAIR_MESH_PREFIX);
+  if (!hair) throw new Error('No hair meshes found in GLB');
+  const head = buildMesh(json, bin, meshMatrices, HEAD_MESH_PREFIX, HEAD_OCCLUDER_SCALE);
+  return { hair, head };
 }
 
 function compileShader(gl, type, source) {
@@ -275,8 +289,9 @@ void main() {
   float spec = pow(max(dot(N, H), 0.0), 22.0);
   float rim = pow(1.0 - max(dot(N, V), 0.0), 2.5);
 
-  // The GLB ships with a neutral 0.5 grey material; brighten it into silver anime hair.
-  vec3 base = vColor * 1.95;
+  // The GLB ships with a neutral 0.5 grey material; lift it into a cool silver that
+  // stays below white so the shading and highlights remain visible on camera.
+  vec3 base = vColor * 1.55 * vec3(0.9, 0.94, 1.0);
   vec3 color = base * mix(0.44, 0.98, shade);
   color += vec3(0.55, 0.68, 1.0) * (1.0 - shade) * 0.08;
   color += vec3(0.95, 0.97, 1.0) * spec * 0.28;
@@ -289,10 +304,10 @@ export class AnimeHair3DRenderer {
     const response = await fetch(url);
     if (!response.ok) throw new Error(`Failed to load GLB (${response.status})`);
     const buffer = await response.arrayBuffer();
-    return new AnimeHair3DRenderer(buildAnimeHairMesh(buffer));
+    return new AnimeHair3DRenderer(buildAnimeHairMeshes(buffer));
   }
 
-  constructor(mesh) {
+  constructor({ hair, head }) {
     this.canvas = document.createElement('canvas');
     const gl = this.canvas.getContext('webgl2', {
       alpha: true,
@@ -308,8 +323,20 @@ export class AnimeHair3DRenderer {
     this.uClip = gl.getUniformLocation(this.program, 'uClip');
     this.uBasis = gl.getUniformLocation(this.program, 'uBasis');
 
-    this.vao = gl.createVertexArray();
-    gl.bindVertexArray(this.vao);
+    this.hair = this.upload(hair);
+    this.head = head ? this.upload(head) : null;
+
+    gl.disable(gl.BLEND);
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.clearColor(0, 0, 0, 0);
+  }
+
+  upload(mesh) {
+    const gl = this.gl;
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
 
     const bufferFor = (location, data, size) => {
       const buffer = gl.createBuffer();
@@ -325,15 +352,20 @@ export class AnimeHair3DRenderer {
     const indexBuffer = gl.createBuffer();
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
-    this.indexCount = mesh.indices.length;
-    this.indexType = mesh.unsignedInt ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT;
-
     gl.bindVertexArray(null);
-    gl.disable(gl.BLEND);
-    gl.disable(gl.CULL_FACE);
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthFunc(gl.LEQUAL);
-    gl.clearColor(0, 0, 0, 0);
+
+    return {
+      vao,
+      indexCount: mesh.indices.length,
+      indexType: mesh.unsignedInt ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
+    };
+  }
+
+  draw(part) {
+    const gl = this.gl;
+    gl.bindVertexArray(part.vao);
+    gl.drawElements(gl.TRIANGLES, part.indexCount, part.indexType, 0);
+    gl.bindVertexArray(null);
   }
 
   render(width, height, pose) {
@@ -349,9 +381,13 @@ export class AnimeHair3DRenderer {
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.uClip, false, pose.clip);
     gl.uniformMatrix3fv(this.uBasis, false, pose.basis);
-    gl.bindVertexArray(this.vao);
-    gl.drawElements(gl.TRIANGLES, this.indexCount, this.indexType, 0);
-    gl.bindVertexArray(null);
+    if (this.head) {
+      // Head goes into the depth buffer only, so it hides the hair behind it.
+      gl.colorMask(false, false, false, false);
+      this.draw(this.head);
+      gl.colorMask(true, true, true, true);
+    }
+    this.draw(this.hair);
     return this.canvas;
   }
 }

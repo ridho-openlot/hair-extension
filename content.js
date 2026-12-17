@@ -1,9 +1,11 @@
 (() => {
   const FILTER_KEY = 'harryHairEnabled';
+  const STYLE_KEY = 'camFilterHairStyle';
 
-  let enabled = false;
+  let activeHair = 'none';
   let processorReady = false;
   let processorError = null;
+  let animeAvailable = true;
   let framePending = false;
   let framePendingSince = 0;
   let frameSeq = 0;
@@ -16,12 +18,16 @@
   let panelHost = null;
   let panelRoot = null;
   let panelEl = null;
-  let toggleEl = null;
+  let filterRows = [];
   let statusTextEl = null;
   let statusDotEl = null;
   let panelOpen = false;
 
   const attachedVideos = new WeakSet();
+
+  function isEnabled() {
+    return activeHair === 'harry' || activeHair === 'anime';
+  }
 
   // ---------- Processor iframe ----------
 
@@ -47,6 +53,7 @@
 
     if (data.type === 'camfilter:ready') {
       processorReady = true;
+      animeAvailable = data.hasAnime !== false;
       processorError = null;
       updateUiState();
       return;
@@ -69,7 +76,7 @@
       if (!bitmap) return;
       try {
         const pipeline = getActivePipeline();
-        if (pipeline && enabled && processorReady && data.seq >= lastDrawnSeq) {
+        if (pipeline && isEnabled() && processorReady && data.seq >= lastDrawnSeq) {
           lastDrawnSeq = data.seq;
           const ctx = pipeline.canvas.getContext('2d');
           if (ctx) ctx.drawImage(bitmap, 0, 0, pipeline.canvas.width, pipeline.canvas.height);
@@ -123,7 +130,7 @@
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    if (!enabled || !processorReady || !processorIframe || !processorIframe.contentWindow) {
+    if (!isEnabled() || !processorReady || !processorIframe || !processorIframe.contentWindow) {
       ctx.drawImage(src, 0, 0, width, height);
       return;
     }
@@ -138,14 +145,14 @@
     const seq = ++frameSeq;
     createImageBitmap(src).then(
       (bitmap) => {
-        if (!enabled || !processorReady || !processorIframe || !processorIframe.contentWindow) {
+        if (!isEnabled() || !processorReady || !processorIframe || !processorIframe.contentWindow) {
           framePending = false;
           bitmap.close();
           return;
         }
         try {
           processorIframe.contentWindow.postMessage(
-            { type: 'camfilter:frame', seq, bitmap },
+            { type: 'camfilter:frame', seq, bitmap, hair: activeHair },
             processorOrigin,
             [bitmap]
           );
@@ -295,7 +302,7 @@
       <style>
         :host { all: initial; }
         .panel {
-          box-sizing: border-box; width: 300px; padding: 16px;
+          box-sizing: border-box; width: 310px; padding: 16px;
           background: #202124; color: #e8eaed; border: 1px solid #3c4043;
           border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
           font-family: 'Google Sans', Roboto, Arial, sans-serif;
@@ -303,12 +310,16 @@
         }
         .title { font-size: 15px; font-weight: 500; margin-bottom: 12px; }
         .filter-row {
+          box-sizing: border-box; width: 100%; margin: 0 0 8px;
           display: flex; align-items: center; justify-content: space-between; gap: 12px;
-          padding: 10px 12px; border-radius: 8px; background: #2d2f31; cursor: pointer;
+          padding: 10px 12px; border: 0; border-radius: 8px; background: #2d2f31;
+          color: inherit; font: inherit; text-align: left; cursor: pointer;
+          transition: background 0.15s ease;
         }
+        .filter-row:hover { background: #3c4043; }
+        .filter-row:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
         .filter-name { font-weight: 500; }
         .filter-desc { font-size: 12px; color: #9aa0a6; margin-top: 2px; }
-        .switch-input { position: absolute; opacity: 0; width: 0; height: 0; }
         .switch {
           position: relative; flex: 0 0 auto; width: 40px; height: 22px;
           border-radius: 11px; background: #5f6368; transition: background 0.15s ease;
@@ -318,27 +329,34 @@
           width: 16px; height: 16px; border-radius: 50%; background: #e8eaed;
           transition: transform 0.15s ease, background 0.15s ease;
         }
-        .switch-input:checked + .switch { background: #b08a00; }
-        .switch-input:checked + .switch::after {
+        .filter-row[aria-checked="true"] .switch { background: #b08a00; }
+        .filter-row[aria-checked="true"] .switch::after {
           transform: translateX(18px); background: #ffe08a;
         }
-        .switch-input:focus-visible + .switch { box-shadow: 0 0 0 2px #8ab4f8; }
+        .credit { font-size: 10px; color: #70757a; margin: -2px 2px 10px; text-align: right; }
         .status {
-          display: flex; align-items: center; gap: 6px; margin-top: 12px;
+          display: flex; align-items: center; gap: 6px; margin-top: 4px;
           font-size: 12px; color: #9aa0a6;
         }
         .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #fdd663; }
       </style>
       <div class="panel" role="dialog" aria-label="Camera filters">
         <div class="title">Camera filters</div>
-        <label class="filter-row">
+        <button type="button" class="filter-row" data-hair="harry" role="switch" aria-checked="false">
           <span>
             <div class="filter-name">Harry Hair</div>
             <div class="filter-desc">Adds 3D golden curly hair to your head</div>
           </span>
-          <input class="switch-input" type="checkbox" aria-label="Enable Harry Hair filter" />
           <span class="switch"></span>
-        </label>
+        </button>
+        <button type="button" class="filter-row" data-hair="anime" role="switch" aria-checked="false">
+          <span>
+            <div class="filter-name">Anime Hair 19</div>
+            <div class="filter-desc">Adds a 3D silver anime hairstyle</div>
+          </span>
+          <span class="switch"></span>
+        </button>
+        <div class="credit">Anime Hair 19 by neutralize · CC BY 4.0</div>
         <div class="status">
           <span class="status-dot"></span>
           <span class="status-text">Loading hair detection…</span>
@@ -348,11 +366,15 @@
     (document.body || document.documentElement).appendChild(panelHost);
 
     panelEl = panelRoot.querySelector('.panel');
-    toggleEl = panelRoot.querySelector('.switch-input');
     statusTextEl = panelRoot.querySelector('.status-text');
     statusDotEl = panelRoot.querySelector('.status-dot');
-
-    toggleEl.addEventListener('change', () => setEnabled(toggleEl.checked));
+    filterRows = Array.from(panelRoot.querySelectorAll('.filter-row'));
+    for (const row of filterRows) {
+      row.addEventListener('click', () => {
+        const hair = row.getAttribute('data-hair');
+        setActiveHair(activeHair === hair ? 'none' : hair);
+      });
+    }
   }
 
   function positionPanel() {
@@ -408,21 +430,27 @@
     if (panelOpen) positionPanel();
   });
 
-  function setEnabled(value) {
-    enabled = !!value;
+  function setActiveHair(style) {
+    activeHair = style;
     framePending = false;
     lastDrawnSeq = frameSeq;
-    chrome.storage.local.set({ [FILTER_KEY]: enabled });
+    chrome.storage.local.set({
+      [STYLE_KEY]: style,
+      [FILTER_KEY]: style === 'harry',
+    });
     updateUiState();
   }
 
   function updateUiState() {
+    const enabled = isEnabled();
     if (buttonEl) {
       buttonEl.classList.toggle('camfilter-active', enabled);
       buttonEl.setAttribute('aria-pressed', String(enabled));
     }
     if (badgeEl) badgeEl.style.display = enabled ? 'block' : 'none';
-    if (toggleEl) toggleEl.checked = enabled;
+    for (const row of filterRows) {
+      row.setAttribute('aria-checked', String(row.getAttribute('data-hair') === activeHair));
+    }
     updateStatus();
   }
 
@@ -435,8 +463,14 @@
     } else if (!processorReady) {
       statusTextEl.textContent = 'Loading hair detection…';
       statusDotEl.style.background = '#fdd663';
-    } else if (enabled) {
+    } else if (activeHair === 'harry') {
       statusTextEl.textContent = 'Harry Hair active';
+      statusDotEl.style.background = '#81c995';
+    } else if (activeHair === 'anime' && !animeAvailable) {
+      statusTextEl.textContent = 'Anime hair model failed to load';
+      statusDotEl.style.background = '#f28b82';
+    } else if (activeHair === 'anime') {
+      statusTextEl.textContent = 'Anime Hair 19 active';
       statusDotEl.style.background = '#81c995';
     } else {
       statusTextEl.textContent = 'Ready';
@@ -446,14 +480,19 @@
 
   // ---------- Bootstrap ----------
 
-  chrome.storage.local.get({ [FILTER_KEY]: false }, (result) => {
-    enabled = !!result[FILTER_KEY];
+  chrome.storage.local.get({ [STYLE_KEY]: null, [FILTER_KEY]: false }, (result) => {
+    let style = result[STYLE_KEY];
+    if (style !== 'harry' && style !== 'anime' && style !== 'none') {
+      style = result[FILTER_KEY] ? 'harry' : 'none';
+    }
+    activeHair = style;
     updateUiState();
   });
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== 'local' || !changes[FILTER_KEY]) return;
-    enabled = !!changes[FILTER_KEY].newValue;
+    if (areaName !== 'local' || !changes[STYLE_KEY]) return;
+    const style = changes[STYLE_KEY].newValue;
+    activeHair = style === 'harry' || style === 'anime' ? style : 'none';
     updateUiState();
   });
 

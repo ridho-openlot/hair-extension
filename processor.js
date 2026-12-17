@@ -1,5 +1,6 @@
 import { FilesetResolver, ImageSegmenter, FaceLandmarker } from './vendor/vision_bundle.mjs';
 import { Hair3DRenderer, computeHeadPose } from './hair3d.js';
+import { AnimeHair3DRenderer } from './animeHair3d.js';
 
 const SEG_MAX_DIM = 320;
 const FULL_BLEND_STRENGTH = 0.94;
@@ -17,6 +18,7 @@ const overlayCtx = overlayCanvas.getContext('2d');
 let segmenter = null;
 let faceLandmarker = null;
 let hairRenderer = null;
+let animeRenderer = null;
 let hairCategoryIndex = 1;
 let occluderCategories = new Set([3]);
 let lastTimestamp = 0;
@@ -119,7 +121,18 @@ async function init() {
     console.warn('[Cam Filter] 3D hair renderer unavailable; using color filter.', error);
   }
 
-  parent.postMessage({ type: 'camfilter:ready', has3d: !!hairRenderer }, '*');
+  try {
+    animeRenderer = await AnimeHair3DRenderer.create(
+      new URL('./assets/anime_hair_19.glb', import.meta.url).href
+    );
+  } catch (error) {
+    console.warn('[Cam Filter] Anime hair renderer unavailable.', error);
+  }
+
+  parent.postMessage(
+    { type: 'camfilter:ready', has3d: !!hairRenderer, hasAnime: !!animeRenderer },
+    '*'
+  );
 }
 
 function extractMasks(result) {
@@ -171,6 +184,11 @@ function segmentMasks(segBitmap, timestamp) {
   });
 }
 
+// Silver-blue tones matching the anime hair, for real hair peeking out under the wig.
+function silverPaletteColor(t) {
+  return [58 + 180 * t, 62 + 182 * t, 76 + 176 * t];
+}
+
 function paletteColor(t) {
   if (t < 0.35) {
     const u = t / 0.35;
@@ -184,7 +202,7 @@ function paletteColor(t) {
   return [206 + 32 * u, 174 + 44 * u, 96 + 76 * u];
 }
 
-function applyHairColor(width, height, mask, blendStrength) {
+function applyHairColor(width, height, mask, blendStrength, palette = paletteColor) {
   resizeCanvas(maskCanvas, mask.width, mask.height);
   const maskImage = maskCtx.createImageData(mask.width, mask.height);
   for (let i = 0, p = 3; i < mask.alpha.length; i++, p += 4) {
@@ -209,7 +227,7 @@ function applyHairColor(width, height, mask, blendStrength) {
     const b = data[i + 2];
     const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
     const t = Math.min(1, Math.max(0, (luminance - 0.05) / 0.78));
-    const [tr, tg, tb] = paletteColor(t);
+    const [tr, tg, tb] = palette(t);
     const blend = (alpha / 255) * blendStrength;
     data[i] = r + (tr - r) * blend;
     data[i + 1] = g + (tg - g) * blend;
@@ -252,7 +270,7 @@ function composite3DHair(width, height, glCanvas, occluders) {
   frameCtx.drawImage(overlayCanvas, 0, 0, width, height);
 }
 
-async function processFrame(bitmap) {
+async function processFrame(bitmap, hairStyle) {
   const width = bitmap.width;
   const height = bitmap.height;
   const scale = Math.min(1, SEG_MAX_DIM / Math.max(width, height));
@@ -288,13 +306,40 @@ async function processFrame(bitmap) {
   frameCtx.drawImage(bitmap, 0, 0, width, height);
   bitmap.close();
 
+  const useAnime = hairStyle === 'anime';
+  const renderer = useAnime ? animeRenderer : hairRenderer;
+
   let pose = null;
-  if (faceLandmarks && hairRenderer) {
+  if (faceLandmarks && renderer) {
     try {
       pose = computeHeadPose(faceLandmarks, width, height);
     } catch (_) {
       pose = null;
     }
+  }
+
+  if (useAnime) {
+    // Without a tracked face there is no wig to draw; leave the frame untouched
+    // rather than flashing the gold Harry Hair tint.
+    if (pose && animeRenderer) {
+      if (masks) {
+        // Tint real hair silver so strands outside the wig match it.
+        applyHairColor(
+          width,
+          height,
+          { width: masks.width, height: masks.height, alpha: masks.hair },
+          UNDERLAY_BLEND_STRENGTH,
+          silverPaletteColor
+        );
+      }
+      try {
+        const glCanvas = animeRenderer.render(width, height, pose);
+        frameCtx.drawImage(glCanvas, 0, 0, width, height);
+      } catch (error) {
+        console.warn('[Cam Filter] Anime hair rendering failed.', error);
+      }
+    }
+    return frameCanvas.transferToImageBitmap();
   }
 
   if (masks) {
@@ -342,7 +387,8 @@ window.addEventListener('message', async (event) => {
   }
 
   try {
-    const output = await processFrame(bitmap);
+    const hairStyle = data.hair === 'anime' ? 'anime' : 'harry';
+    const output = await processFrame(bitmap, hairStyle);
     parent.postMessage({ type: 'camfilter:result', seq, bitmap: output }, '*', [output]);
   } catch (error) {
     parent.postMessage(

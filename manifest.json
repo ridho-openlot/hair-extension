@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Cam Filter for Google Meet",
   "version": "1.0.0",
-  "description": "Adds camera filters to Google Meet. Includes the Harry Hair filter, which detects your head and paints your hair dark yellow.",
+  "description": "Adds 3D hair filters to your Google Meet camera: golden curly Harry Hair and a silver anime hairstyle.",
   "permissions": [
     "storage"
   ],
@@ -38,7 +38,8 @@
         "vendor/*",
         "models/*",
         "hair3d.js",
-        "assets/*"
+        "assets/*",
+        "animeHair3d.js"
       ],
       "matches": [
         "https://meet.google.com/*"
