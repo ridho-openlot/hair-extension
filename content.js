@@ -1,15 +1,11 @@
 (() => {
   const FILTER_KEY = 'harryHairEnabled';
   const STYLE_KEY = 'camFilterHairStyle';
-  const FAST_KEY = 'camFilterFastMode';
 
   let activeHair = 'none';
   let processorReady = false;
   let processorError = null;
   let animeAvailable = true;
-  let fastAvailable = true;
-  let fastMode = false;
-  let fastRowEl = null;
   let framePending = false;
   let framePendingSince = 0;
   let frameSeq = 0;
@@ -58,7 +54,6 @@
     if (data.type === 'camfilter:ready') {
       processorReady = true;
       animeAvailable = data.hasAnime !== false;
-      fastAvailable = data.hasFast !== false;
       processorError = null;
       updateUiState();
       return;
@@ -157,7 +152,7 @@
         }
         try {
           processorIframe.contentWindow.postMessage(
-            { type: 'camfilter:frame', seq, bitmap, hair: activeHair, fast: fastMode },
+            { type: 'camfilter:frame', seq, bitmap, hair: activeHair },
             processorOrigin,
             [bitmap]
           );
@@ -338,7 +333,6 @@
         .filter-row[aria-checked="true"] .switch::after {
           transform: translateX(18px); background: #ffe08a;
         }
-        .option-row { margin-top: 4px; background: #262729; }
         .credit { font-size: 10px; color: #70757a; margin: -2px 2px 10px; text-align: right; }
         .status {
           display: flex; align-items: center; gap: 6px; margin-top: 4px;
@@ -363,13 +357,6 @@
           <span class="switch"></span>
         </button>
         <div class="credit">Anime Hair 19 by neutralize · CC BY 4.0</div>
-        <button type="button" class="filter-row option-row" data-option="fast" role="switch" aria-checked="false">
-          <span>
-            <div class="filter-name">Fast mode</div>
-            <div class="filter-desc">Processes the hair on the GPU for a smoother camera</div>
-          </span>
-          <span class="switch"></span>
-        </button>
         <div class="status">
           <span class="status-dot"></span>
           <span class="status-text">Loading hair detection…</span>
@@ -381,15 +368,13 @@
     panelEl = panelRoot.querySelector('.panel');
     statusTextEl = panelRoot.querySelector('.status-text');
     statusDotEl = panelRoot.querySelector('.status-dot');
-    filterRows = Array.from(panelRoot.querySelectorAll('.filter-row[data-hair]'));
+    filterRows = Array.from(panelRoot.querySelectorAll('.filter-row'));
     for (const row of filterRows) {
       row.addEventListener('click', () => {
         const hair = row.getAttribute('data-hair');
         setActiveHair(activeHair === hair ? 'none' : hair);
       });
     }
-    fastRowEl = panelRoot.querySelector('.option-row[data-option="fast"]');
-    fastRowEl.addEventListener('click', () => setFastMode(!fastMode));
   }
 
   function positionPanel() {
@@ -456,14 +441,6 @@
     updateUiState();
   }
 
-  function setFastMode(value) {
-    fastMode = !!value;
-    framePending = false;
-    lastDrawnSeq = frameSeq;
-    chrome.storage.local.set({ [FAST_KEY]: fastMode });
-    updateUiState();
-  }
-
   function updateUiState() {
     const enabled = isEnabled();
     if (buttonEl) {
@@ -474,7 +451,6 @@
     for (const row of filterRows) {
       row.setAttribute('aria-checked', String(row.getAttribute('data-hair') === activeHair));
     }
-    if (fastRowEl) fastRowEl.setAttribute('aria-checked', String(fastMode));
     updateStatus();
   }
 
@@ -486,9 +462,6 @@
       statusDotEl.title = processorError;
     } else if (!processorReady) {
       statusTextEl.textContent = 'Loading hair detection…';
-      statusDotEl.style.background = '#fdd663';
-    } else if (fastMode && !fastAvailable && isEnabled()) {
-      statusTextEl.textContent = 'Fast mode unavailable here; using normal mode';
       statusDotEl.style.background = '#fdd663';
     } else if (activeHair === 'harry') {
       statusTextEl.textContent = 'Harry Hair active';
@@ -507,8 +480,7 @@
 
   // ---------- Bootstrap ----------
 
-  chrome.storage.local.get({ [STYLE_KEY]: null, [FILTER_KEY]: false, [FAST_KEY]: false }, (result) => {
-    fastMode = result[FAST_KEY] === true;
+  chrome.storage.local.get({ [STYLE_KEY]: null, [FILTER_KEY]: false }, (result) => {
     let style = result[STYLE_KEY];
     if (style !== 'harry' && style !== 'anime' && style !== 'none') {
       style = result[FILTER_KEY] ? 'harry' : 'none';
@@ -518,12 +490,7 @@
   });
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== 'local') return;
-    if (changes[FAST_KEY]) {
-      fastMode = changes[FAST_KEY].newValue === true;
-      updateUiState();
-    }
-    if (!changes[STYLE_KEY]) return;
+    if (areaName !== 'local' || !changes[STYLE_KEY]) return;
     const style = changes[STYLE_KEY].newValue;
     activeHair = style === 'harry' || style === 'anime' ? style : 'none';
     updateUiState();

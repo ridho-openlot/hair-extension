@@ -144,7 +144,7 @@ async function init() {
   try {
     compositor = new FrameCompositor();
   } catch (error) {
-    console.warn('[Cam Filter] Fast mode unavailable; using normal processing.', error);
+    console.warn('[Cam Filter] GPU compositing unavailable; using CPU processing.', error);
   }
 
   parent.postMessage(
@@ -152,7 +152,7 @@ async function init() {
       type: 'camfilter:ready',
       has3d: !!hairRenderer,
       hasAnime: !!animeRenderer,
-      hasFast: !!compositor,
+      hasGpuCompositing: !!compositor,
     },
     '*'
   );
@@ -326,9 +326,9 @@ function composite3DHair(width, height, glCanvas, occluders) {
   frameCtx.drawImage(overlayCanvas, 0, 0, width, height);
 }
 
-// Fast mode: same look as the normal path, but recolouring and layering happen
-// in one GPU pass (compositor.js) instead of per-pixel JavaScript.
-function composeFast(frame, width, height, masks, useAnime, pose, hairOpacity) {
+// Default path: recolouring and layering happen in one GPU pass (compositor.js).
+// The CPU path below is only a fallback for when WebGL2 is unavailable or fails.
+function composeOnGpu(frame, width, height, masks, useAnime, pose, hairOpacity) {
   let recolor = 0;
   let palette = paletteColor;
   let layer = null;
@@ -371,7 +371,7 @@ function composeFast(frame, width, height, masks, useAnime, pose, hairOpacity) {
   });
 }
 
-async function processFrame(bitmap, hairStyle, fast = false) {
+async function processFrame(bitmap, hairStyle) {
   const width = bitmap.width;
   const height = bitmap.height;
   const scale = Math.min(1, SEG_MAX_DIM / Math.max(width, height));
@@ -422,13 +422,13 @@ async function processFrame(bitmap, hairStyle, fast = false) {
     }
   }
 
-  if (fast && compositor) {
+  if (compositor) {
     try {
-      const output = composeFast(bitmap, width, height, masks, useAnime, pose, hairOpacity);
+      const output = composeOnGpu(bitmap, width, height, masks, useAnime, pose, hairOpacity);
       bitmap.close();
       return output;
     } catch (error) {
-      console.warn('[Cam Filter] Fast mode failed; using normal processing.', error);
+      console.warn('[Cam Filter] GPU compositing failed; using CPU processing.', error);
     }
   }
 
@@ -512,7 +512,7 @@ window.addEventListener('message', async (event) => {
 
   try {
     const hairStyle = data.hair === 'anime' ? 'anime' : 'harry';
-    const output = await processFrame(bitmap, hairStyle, data.fast === true);
+    const output = await processFrame(bitmap, hairStyle);
     parent.postMessage({ type: 'camfilter:result', seq, bitmap: output }, '*', [output]);
   } catch (error) {
     parent.postMessage(

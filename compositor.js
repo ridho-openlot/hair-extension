@@ -1,4 +1,4 @@
-// Fast mode: builds the output frame in a single WebGL pass on the GPU.
+// Builds the output frame in a single WebGL pass on the GPU (the default path).
 // The camera frame, the soft hair/face masks and the 3D hair layer are all
 // combined in one shader, so no pixel data has to come back to the CPU
 // (the normal path recolours every pixel in JavaScript and copies the 3D hair
