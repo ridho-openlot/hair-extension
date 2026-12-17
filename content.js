@@ -196,6 +196,10 @@
         background: #7a5c00; box-shadow: inset 0 0 0 2px #e8c547;
       }
       #camfilter-control .camfilter-btn svg { width: 24px; height: 24px; display: block; }
+      #camfilter-control.camfilter-floating {
+        position: fixed; left: 16px; bottom: 16px; z-index: 2147483646; height: auto;
+      }
+      #camfilter-control.camfilter-floating .camfilter-btn { box-shadow: 0 2px 8px rgba(0,0,0,0.4); }
       #camfilter-control .camfilter-badge {
         position: absolute; top: 7px; right: 7px; width: 10px; height: 10px;
         border-radius: 50%; background: #e8c547; display: none;
@@ -211,32 +215,54 @@
       <path d="M19.4 3.2l.9 2 2 .9-2 .9-.9 2-.9-2-2-.9 2-.9.9-2z"/>
     </svg>`;
 
+  // Meet keeps hidden copies of controls around (e.g. the lobby's buttons stay in
+  // the page after joining), so only visible elements count.
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (typeof el.checkVisibility === 'function') {
+      return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+    }
+    return el.getClientRects().length > 0;
+  }
+
+  function labelOf(button) {
+    return button.getAttribute('aria-label') || '';
+  }
+
+  function isOwnControl(el) {
+    return !!controlHost && controlHost.contains(el);
+  }
+
   function findControlBar() {
-    const buttons = Array.from(document.querySelectorAll('button[aria-label]'));
+    const buttons = Array.from(document.querySelectorAll('button[aria-label]')).filter(
+      (b) => !isOwnControl(b) && isVisible(b)
+    );
     if (!buttons.length) return null;
-    const cameraBtn = buttons.find((b) => /camera/i.test(b.getAttribute('aria-label') || ''));
-    const micBtn = buttons.find((b) => /microphone/i.test(b.getAttribute('aria-label') || ''));
-    const leaveBtn = buttons.find((b) => /leave/i.test(b.getAttribute('aria-label') || ''));
-    const anchor = micBtn || cameraBtn || leaveBtn;
+    const isMediaButton = (b) => /microphone|camera/i.test(labelOf(b));
+    const mediaButtons = buttons.filter(isMediaButton);
+    // In a call the bar has a "Leave call" button; the lobby has none.
+    const leaveBtn = buttons.find((b) => /leave call|leave meeting|^leave\b/i.test(labelOf(b)));
+    const anchor = leaveBtn || mediaButtons[0];
     if (!anchor) return null;
 
     let node = anchor;
     let fallback = null;
-    for (let depth = 0; depth < 10 && node && node.parentElement; depth++) {
+    for (let depth = 0; depth < 12 && node && node.parentElement; depth++) {
       node = node.parentElement;
       if (node === document.body || node === document.documentElement) break;
       const count = node.querySelectorAll('button[aria-label]').length;
-      if (count < 2 || count > 40) continue;
-      if (leaveBtn && node.contains(leaveBtn)) return { bar: node, leaveBtn };
-      if (!fallback && count >= 3) fallback = node;
+      if (count < 2 || count > 80) continue;
+      const hasMedia = mediaButtons.some((b) => node.contains(b));
+      if (leaveBtn && hasMedia && node.contains(leaveBtn)) return { bar: node, leaveBtn };
+      if (!leaveBtn && hasMedia && count >= 3 && !fallback) fallback = node;
     }
     return fallback ? { bar: fallback, leaveBtn: null } : null;
   }
 
-  function mountControl(barInfo) {
-    if (controlHost && controlHost.isConnected) return;
+  function createControl() {
     const existing = document.getElementById('camfilter-control');
-    if (existing) existing.remove();
+    if (existing && existing !== controlHost) existing.remove();
+    if (controlHost) return;
 
     addControlStyles();
 
@@ -262,24 +288,62 @@
     });
 
     controlHost.appendChild(buttonEl);
+  }
 
+  // Places the button in Meet's control bar (just before "Leave call" when there is one).
+  function mountControl(barInfo) {
+    createControl();
+    controlHost.classList.remove('camfilter-floating');
     const { bar, leaveBtn } = barInfo;
+    let before = null;
     if (leaveBtn) {
       let child = leaveBtn;
       while (child.parentElement && child.parentElement !== bar) child = child.parentElement;
-      if (child.parentElement === bar) bar.insertBefore(controlHost, child);
-      else bar.appendChild(controlHost);
-    } else {
-      bar.appendChild(controlHost);
+      if (child.parentElement === bar) before = child;
     }
+    if (controlHost.parentElement !== bar || controlHost.nextSibling !== before) {
+      bar.insertBefore(controlHost, before);
+    }
+    mountedBar = bar;
+    updateUiState();
+    if (panelOpen) positionPanel();
+  }
 
+  // If no control bar can be found, keep the button reachable in a corner.
+  function mountFloating() {
+    createControl();
+    controlHost.classList.add('camfilter-floating');
+    if (controlHost.parentElement !== document.body) document.body.appendChild(controlHost);
+    mountedBar = null;
     updateUiState();
   }
 
+  let mountedBar = null;
+  let missingSince = 0;
+  const FLOATING_AFTER_MS = 3000;
+
   function ensureControl() {
-    if (controlHost && controlHost.isConnected) return;
+    if (!document.body) return;
+    const inVisibleBar =
+      controlHost && mountedBar && mountedBar.contains(controlHost) && isVisible(controlHost);
+    if (inVisibleBar) {
+      // Stay put unless we are in the lobby's bar and a call bar (with Leave) has appeared.
+      const barInfo = findControlBar();
+      if (barInfo && barInfo.leaveBtn && barInfo.bar !== mountedBar) mountControl(barInfo);
+      missingSince = 0;
+      return;
+    }
+
     const barInfo = findControlBar();
-    if (barInfo) mountControl(barInfo);
+    if (barInfo) {
+      mountControl(barInfo);
+      missingSince = 0;
+      return;
+    }
+
+    if (!missingSince) missingSince = performance.now();
+    const isFloating = controlHost && controlHost.classList.contains('camfilter-floating');
+    if (!isFloating && performance.now() - missingSince > FLOATING_AFTER_MS) mountFloating();
   }
 
   let ensureTimer = null;
