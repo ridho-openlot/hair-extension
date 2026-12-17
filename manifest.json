@@ -39,7 +39,8 @@
         "models/*",
         "hair3d.js",
         "assets/*",
-        "animeHair3d.js"
+        "animeHair3d.js",
+        "compositor.js"
       ],
       "matches": [
         "https://meet.google.com/*"

@@ -1,6 +1,7 @@
 import { FilesetResolver, ImageSegmenter, FaceLandmarker } from './vendor/vision_bundle.mjs';
 import { Hair3DRenderer, measureHeadPose, PoseSmoother } from './hair3d.js';
 import { AnimeHair3DRenderer } from './animeHair3d.js';
+import { FrameCompositor } from './compositor.js';
 
 const SEG_MAX_DIM = 320;
 const FULL_BLEND_STRENGTH = 0.94;
@@ -26,6 +27,7 @@ let segmenter = null;
 let faceLandmarker = null;
 let hairRenderer = null;
 let animeRenderer = null;
+let compositor = null;
 let hairCategoryIndex = 1;
 let occluderCategories = new Set([3]);
 let lastTimestamp = 0;
@@ -139,8 +141,19 @@ async function init() {
     console.warn('[Cam Filter] Anime hair renderer unavailable.', error);
   }
 
+  try {
+    compositor = new FrameCompositor();
+  } catch (error) {
+    console.warn('[Cam Filter] Fast mode unavailable; using normal processing.', error);
+  }
+
   parent.postMessage(
-    { type: 'camfilter:ready', has3d: !!hairRenderer, hasAnime: !!animeRenderer },
+    {
+      type: 'camfilter:ready',
+      has3d: !!hairRenderer,
+      hasAnime: !!animeRenderer,
+      hasFast: !!compositor,
+    },
     '*'
   );
 }
@@ -313,7 +326,52 @@ function composite3DHair(width, height, glCanvas, occluders) {
   frameCtx.drawImage(overlayCanvas, 0, 0, width, height);
 }
 
-async function processFrame(bitmap, hairStyle) {
+// Fast mode: same look as the normal path, but recolouring and layering happen
+// in one GPU pass (compositor.js) instead of per-pixel JavaScript.
+function composeFast(frame, width, height, masks, useAnime, pose, hairOpacity) {
+  let recolor = 0;
+  let palette = paletteColor;
+  let layer = null;
+  let layerOpacity = 1;
+  let occlude = false;
+
+  if (useAnime) {
+    if (pose && animeRenderer) {
+      recolor = UNDERLAY_BLEND_STRENGTH * hairOpacity;
+      palette = wigUnderlayColor;
+      try {
+        layer = animeRenderer.render(width, height, pose);
+        layerOpacity = hairOpacity;
+      } catch (error) {
+        console.warn('[Cam Filter] Anime hair rendering failed.', error);
+      }
+    }
+  } else {
+    recolor = FULL_BLEND_STRENGTH + (UNDERLAY_BLEND_STRENGTH - FULL_BLEND_STRENGTH) * hairOpacity;
+    if (pose && hairRenderer) {
+      try {
+        layer = hairRenderer.render(width, height, pose, hairOpacity);
+        occlude = true;
+      } catch (error) {
+        console.warn('[Cam Filter] 3D hair rendering failed; using color filter.', error);
+      }
+    }
+  }
+
+  return compositor.render({
+    frame,
+    width,
+    height,
+    masks,
+    recolor,
+    palette,
+    layer,
+    layerOpacity,
+    occlude,
+  });
+}
+
+async function processFrame(bitmap, hairStyle, fast = false) {
   const width = bitmap.width;
   const height = bitmap.height;
   const scale = Math.min(1, SEG_MAX_DIM / Math.max(width, height));
@@ -343,12 +401,6 @@ async function processFrame(bitmap, hairStyle) {
     segBitmap.close();
   }
 
-  resizeCanvas(frameCanvas, width, height);
-  frameCtx.globalCompositeOperation = 'source-over';
-  frameCtx.globalAlpha = 1;
-  frameCtx.drawImage(bitmap, 0, 0, width, height);
-  bitmap.close();
-
   const useAnime = hairStyle === 'anime';
   const renderer = useAnime ? animeRenderer : hairRenderer;
 
@@ -369,6 +421,22 @@ async function processFrame(bitmap, hairStyle) {
       hairOpacity = smoothed.opacity;
     }
   }
+
+  if (fast && compositor) {
+    try {
+      const output = composeFast(bitmap, width, height, masks, useAnime, pose, hairOpacity);
+      bitmap.close();
+      return output;
+    } catch (error) {
+      console.warn('[Cam Filter] Fast mode failed; using normal processing.', error);
+    }
+  }
+
+  resizeCanvas(frameCanvas, width, height);
+  frameCtx.globalCompositeOperation = 'source-over';
+  frameCtx.globalAlpha = 1;
+  frameCtx.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close();
 
   if (useAnime) {
     // Without a tracked face there is no wig to draw; leave the frame untouched
@@ -444,7 +512,7 @@ window.addEventListener('message', async (event) => {
 
   try {
     const hairStyle = data.hair === 'anime' ? 'anime' : 'harry';
-    const output = await processFrame(bitmap, hairStyle);
+    const output = await processFrame(bitmap, hairStyle, data.fast === true);
     parent.postMessage({ type: 'camfilter:result', seq, bitmap: output }, '*', [output]);
   } catch (error) {
     parent.postMessage(
