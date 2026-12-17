@@ -160,14 +160,18 @@ in vec3 vNormal;
 in vec3 vLocal;
 in vec3 vLocalNormal;
 uniform sampler2D uTexture;
+uniform float uOpacity;
+uniform float uInterior;
 out vec4 outColor;
 
 void main() {
-  // Cut off the underside of the cap so it ends at the nape / temples.
+  // Fade out the underside of the cap so it ends softly at the nape / temples.
   float minY = mix(-0.2, 0.08, smoothstep(-0.25, 0.5, vLocal.z));
-  if (vLocal.y < minY) discard;
+  float bottomFade = smoothstep(minY, minY + 0.1, vLocal.y);
+  if (bottomFade <= 0.0) discard;
 
   vec3 N = normalize(vNormal);
+  if (uInterior > 0.5) N = -N;
   vec3 L = normalize(vec3(0.32, 0.8, 0.5));
   vec3 V = vec3(0.0, 0.0, 1.0);
   vec3 H = normalize(L + V);
@@ -190,7 +194,17 @@ void main() {
   color *= mix(0.76, 1.06, smoothstep(-0.18, 0.86, vLocal.y));
   color *= mix(0.84, 1.06, smoothstep(-0.1, 0.95, N.y));
   color += vec3(1.0, 0.94, 0.8) * spec * 0.16;
-  outColor = vec4(min(color, vec3(1.0)), 1.0);
+  // The inside of the cap (seen past the face, at the nape) sits in shadow.
+  color *= mix(1.0, 0.5, uInterior);
+
+  // Soft, wispy silhouette: toward the outline only the bright curl strands stay
+  // opaque, so the edge breaks up into curls instead of a hard helmet line.
+  float strand = dot(base, vec3(0.299, 0.587, 0.114));
+  float facing = abs(N.z);
+  float edge = smoothstep(0.02, 0.42, facing + (strand - 0.5) * 0.55);
+  float alpha = edge * bottomFade * uOpacity;
+  if (alpha < 0.004) discard;
+  outColor = vec4(min(color, vec3(1.0)) * alpha, alpha);
 }`;
 
 function normalize3(v) {
@@ -202,33 +216,70 @@ function cross3(a, b) {
   return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 }
 
-function computeHeadPose(landmarks, width, height) {
+// Left/right landmark pairs around the face outline. Averaging several pairs gives
+// a much steadier left-right axis and head width than the two cheek points alone.
+const SIDE_PAIRS = [
+  [234, 454],
+  [127, 356],
+  [93, 323],
+  [132, 361],
+];
+// Top/bottom pairs along the face's vertical midline.
+const MIDLINE_PAIRS = [
+  [10, 152],
+  [151, 199],
+  [9, 200],
+];
+
+// Raw head pose in pixel units: anchor (mid-face), right/up axes, and head width.
+function measureHeadPose(landmarks, width, height) {
   if (!landmarks || landmarks.length < 455) return null;
   const point = (index) => {
     const p = landmarks[index];
     return [p.x * width, (1 - p.y) * height, -p.z * width];
   };
+
+  const right = [0, 0, 0];
+  for (const [l, r] of SIDE_PAIRS) {
+    const a = point(l);
+    const b = point(r);
+    right[0] += b[0] - a[0];
+    right[1] += b[1] - a[1];
+    right[2] += b[2] - a[2];
+  }
+  // Anchor and size stay on the cheek line the hair geometry was fitted to;
+  // PoseSmoother takes out their frame-to-frame jitter.
   const cheekLeft = point(234);
   const cheekRight = point(454);
-  const forehead = point(10);
-  const chin = point(152);
-
-  const cheekDelta = [
+  const anchor = [(cheekLeft[0] + cheekRight[0]) / 2, (cheekLeft[1] + cheekRight[1]) / 2];
+  const scale = Math.hypot(
     cheekRight[0] - cheekLeft[0],
     cheekRight[1] - cheekLeft[1],
-    cheekRight[2] - cheekLeft[2],
-  ];
-  const upRaw = [forehead[0] - chin[0], forehead[1] - chin[1], forehead[2] - chin[2]];
+    cheekRight[2] - cheekLeft[2]
+  );
 
-  const R = normalize3(cheekDelta);
-  let F = normalize3(cross3(R, normalize3(upRaw)));
+  const up = [0, 0, 0];
+  for (const [top, bottom] of MIDLINE_PAIRS) {
+    const a = point(top);
+    const b = point(bottom);
+    up[0] += a[0] - b[0];
+    up[1] += a[1] - b[1];
+    up[2] += a[2] - b[2];
+  }
+
+  if (!Number.isFinite(scale) || scale < 4) return null;
+  return { anchor, right: normalize3(right), up: normalize3(up), scale };
+}
+
+// Turns a (possibly smoothed) raw pose into the matrices the renderer uses.
+function buildHeadPose(raw, width, height) {
+  if (!raw) return null;
+  const R = normalize3(raw.right);
+  let F = normalize3(cross3(R, normalize3(raw.up)));
   if (F[2] < 0) F = [-F[0], -F[1], -F[2]];
   const U = normalize3(cross3(F, R));
-  const scale = Math.hypot(cheekDelta[0], cheekDelta[1], cheekDelta[2]);
-  if (!Number.isFinite(scale) || scale < 4) return null;
-
-  const anchorX = (cheekLeft[0] + cheekRight[0]) / 2;
-  const anchorY = (cheekLeft[1] + cheekRight[1]) / 2;
+  const scale = raw.scale;
+  const [anchorX, anchorY] = raw.anchor;
   const ax = (2 * scale) / width;
   const ay = (2 * scale) / height;
   const cx = (2 * anchorX) / width - 1;
@@ -249,6 +300,101 @@ function computeHeadPose(landmarks, width, height) {
   };
 }
 
+function computeHeadPose(landmarks, width, height) {
+  return buildHeadPose(measureHeadPose(landmarks, width, height), width, height);
+}
+
+// One-Euro filter: heavy smoothing when the head is still (kills jitter),
+// light smoothing when it moves fast (keeps lag low).
+class OneEuroFilter {
+  constructor(minCutoff, beta, derivativeCutoff = 1.0) {
+    this.minCutoff = minCutoff;
+    this.beta = beta;
+    this.derivativeCutoff = derivativeCutoff;
+    this.value = null;
+    this.derivative = 0;
+  }
+
+  static alpha(cutoff, dt) {
+    const tau = 1 / (2 * Math.PI * cutoff);
+    return 1 / (1 + tau / dt);
+  }
+
+  filter(x, dt) {
+    if (this.value === null) {
+      this.value = x;
+      return x;
+    }
+    const dx = (x - this.value) / dt;
+    const ad = OneEuroFilter.alpha(this.derivativeCutoff, dt);
+    this.derivative += ad * (dx - this.derivative);
+    const cutoff = this.minCutoff + this.beta * Math.abs(this.derivative);
+    this.value += OneEuroFilter.alpha(cutoff, dt) * (x - this.value);
+    return this.value;
+  }
+}
+
+// Smooths raw head poses over time, holds the last pose briefly when the face is
+// lost, and fades the hair in and out instead of letting it pop.
+const HOLD_MS = 600;
+const FADE_IN_MS = 180;
+const FADE_OUT_MS = 260;
+
+class PoseSmoother {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    // Position/size are in pixels, so their speed-sensitivity (beta) is small;
+    // axes are unit vectors, so theirs is larger.
+    this.position = [0, 1].map(() => new OneEuroFilter(1.0, 0.007));
+    this.scale = new OneEuroFilter(0.8, 0.004);
+    this.right = [0, 1, 2].map(() => new OneEuroFilter(1.2, 0.6));
+    this.up = [0, 1, 2].map(() => new OneEuroFilter(1.2, 0.6));
+    this.last = null;
+    this.lastSeen = -Infinity;
+    this.lastTime = null;
+    this.opacity = 0;
+    this.size = null;
+  }
+
+  // raw: measureHeadPose() result or null. Returns { pose, opacity } or null.
+  update(raw, width, height, timeMs) {
+    if (!this.size || this.size[0] !== width || this.size[1] !== height) {
+      this.reset();
+      this.size = [width, height];
+    }
+    const dt = this.lastTime === null ? 1 / 30 : Math.max(1e-3, (timeMs - this.lastTime) / 1000);
+    this.lastTime = timeMs;
+
+    if (raw) {
+      if (timeMs - this.lastSeen > HOLD_MS) {
+        // Face came back after a long gap: start fresh instead of sliding over.
+        const opacity = this.opacity;
+        this.reset();
+        this.size = [width, height];
+        this.opacity = opacity;
+        this.lastTime = timeMs;
+      }
+      this.lastSeen = timeMs;
+      this.last = {
+        anchor: raw.anchor.map((v, i) => this.position[i].filter(v, dt)),
+        scale: this.scale.filter(raw.scale, dt),
+        right: raw.right.map((v, i) => this.right[i].filter(v, dt)),
+        up: raw.up.map((v, i) => this.up[i].filter(v, dt)),
+      };
+      this.opacity = Math.min(1, this.opacity + (dt * 1000) / FADE_IN_MS);
+    } else {
+      this.opacity = Math.max(0, this.opacity - (dt * 1000) / FADE_OUT_MS);
+      if (timeMs - this.lastSeen > HOLD_MS) this.opacity = 0;
+    }
+
+    if (!this.last || this.opacity <= 0) return null;
+    return { pose: buildHeadPose(this.last, width, height), opacity: this.opacity };
+  }
+}
+
 export class Hair3DRenderer {
   constructor(textureImage) {
     this.canvas = document.createElement('canvas');
@@ -266,6 +412,8 @@ export class Hair3DRenderer {
     this.uClip = gl.getUniformLocation(this.program, 'uClip');
     this.uBasis = gl.getUniformLocation(this.program, 'uBasis');
     this.uTexture = gl.getUniformLocation(this.program, 'uTexture');
+    this.uOpacity = gl.getUniformLocation(this.program, 'uOpacity');
+    this.uInterior = gl.getUniformLocation(this.program, 'uInterior');
 
     this.texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
@@ -300,14 +448,16 @@ export class Hair3DRenderer {
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, shell.indices, gl.STATIC_DRAW);
 
     gl.bindVertexArray(null);
-    gl.disable(gl.BLEND);
-    gl.disable(gl.CULL_FACE);
+    // Premultiplied-alpha blending so the soft hair edges composite cleanly.
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.enable(gl.CULL_FACE);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.clearColor(0, 0, 0, 0);
   }
 
-  render(width, height, pose) {
+  render(width, height, pose, opacity = 1) {
     const gl = this.gl;
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
@@ -323,11 +473,18 @@ export class Hair3DRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     gl.uniform1i(this.uTexture, 0);
+    gl.uniform1f(this.uOpacity, opacity);
     gl.bindVertexArray(this.vao);
+    // Back faces first (the shaded inside of the cap), then the outside over them.
+    gl.cullFace(gl.FRONT);
+    gl.uniform1f(this.uInterior, 1);
+    gl.drawElements(gl.TRIANGLES, this.indexCount, gl.UNSIGNED_SHORT, 0);
+    gl.cullFace(gl.BACK);
+    gl.uniform1f(this.uInterior, 0);
     gl.drawElements(gl.TRIANGLES, this.indexCount, gl.UNSIGNED_SHORT, 0);
     gl.bindVertexArray(null);
     return this.canvas;
   }
 }
 
-export { computeHeadPose };
+export { computeHeadPose, measureHeadPose, buildHeadPose, PoseSmoother };
