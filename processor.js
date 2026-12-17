@@ -225,9 +225,10 @@ function segmentMasks(segBitmap, timestamp) {
   });
 }
 
-// Silver-blue tones matching the anime hair, for real hair peeking out under the wig.
-function silverPaletteColor(t) {
-  return [58 + 180 * t, 62 + 182 * t, 76 + 176 * t];
+// Gold tones for real hair peeking out under the anime wig. Dark hair is lifted
+// into mid-gold so it doesn't show as a dark fringe around the wig.
+function wigUnderlayColor(t) {
+  return paletteColor(0.4 + 0.6 * t);
 }
 
 function paletteColor(t) {
@@ -374,13 +375,13 @@ async function processFrame(bitmap, hairStyle) {
     // rather than flashing the gold Harry Hair tint.
     if (pose && animeRenderer) {
       if (masks) {
-        // Tint real hair silver so strands outside the wig match it.
+        // Tint real hair gold so strands outside the wig match it.
         applyHairColor(
           width,
           height,
           { width: masks.width, height: masks.height, alpha: masks.hair },
           UNDERLAY_BLEND_STRENGTH * hairOpacity,
-          silverPaletteColor
+          wigUnderlayColor
         );
       }
       try {

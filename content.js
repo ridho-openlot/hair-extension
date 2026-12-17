@@ -352,7 +352,7 @@
         <button type="button" class="filter-row" data-hair="anime" role="switch" aria-checked="false">
           <span>
             <div class="filter-name">Anime Hair 19</div>
-            <div class="filter-desc">Adds a 3D silver anime hairstyle</div>
+            <div class="filter-desc">Adds a 3D dark-yellow anime hairstyle with brown roots</div>
           </span>
           <span class="switch"></span>
         </button>

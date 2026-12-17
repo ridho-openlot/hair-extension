@@ -1,14 +1,29 @@
 // Renders the hair meshes from anime_hair_19.glb. The model's head mesh is drawn
 // depth-only, so hair strands behind the head are hidden instead of covering the
 // face. Eye, eyebrow and eyelash meshes are not used.
-const MODEL_SCALE = 3.5;
-const MODEL_CENTER = [0, 1.7936, -0.06];
+// Fit of the model to the tracked head. Pose units: 1 = cheek-to-cheek width
+// (landmarks 234-454); origin = midpoint of those landmarks, just below eye level.
+// MODEL_SCALE: model units -> pose units. Tuned on camera so the wig covers the
+// whole real head including its hair (the anime cranium is narrow for its face).
+// MODEL_CENTER: the model point placed on the pose origin (y = the model's eye
+// line, so the fringe ends around the eyebrows). Both were checked against a
+// real Meet screenshot.
+const MODEL_SCALE = 4.4;
+const MODEL_CENTER = [0, 1.83, -0.06];
 // Mesh names in anime_hair_19.glb: Front_parts13_* are hair strands,
 // Front_parts14_78 is the head/face.
 const HAIR_MESH_PREFIX = 'Front_parts13';
 const HEAD_MESH_PREFIX = 'Front_parts14';
 // Shrink the head occluder slightly so hair lying on the scalp is never hidden by it.
 const HEAD_OCCLUDER_SCALE = 0.97;
+
+// Hair colour: brown at the roots, turning dark yellow about 1 cm out from the
+// scalp. Distances are in pose units; 1 pose unit ~ 14 cm (cheek to cheek), so
+// 1 cm ~ 0.07.
+const ROOT_COLOR = [0.3, 0.19, 0.08];
+const HAIR_COLOR = [0.7, 0.5, 0.09];
+const ROOT_BROWN_UNTIL = 0.07;
+const ROOT_FADE_LENGTH = 0.07;
 
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
@@ -216,11 +231,74 @@ function buildMesh(json, bin, meshMatrices, namePrefix, shrink = 1) {
   };
 }
 
+// Distance from each hair vertex to the nearest scalp vertex, using a grid so it
+// stays fast at load time. Beyond the search radius the result is capped.
+function distancesToScalp(hairPositions, scalpPositions, maxDistance) {
+  const cell = maxDistance / 2;
+  const key = (x, y, z) => `${x},${y},${z}`;
+  const grid = new Map();
+  for (let j = 0; j < scalpPositions.length; j += 3) {
+    const k = key(
+      Math.floor(scalpPositions[j] / cell),
+      Math.floor(scalpPositions[j + 1] / cell),
+      Math.floor(scalpPositions[j + 2] / cell)
+    );
+    let bucket = grid.get(k);
+    if (!bucket) grid.set(k, (bucket = []));
+    bucket.push(j);
+  }
+  const out = new Float32Array(hairPositions.length / 3);
+  for (let i = 0; i < out.length; i++) {
+    const x = hairPositions[i * 3];
+    const y = hairPositions[i * 3 + 1];
+    const z = hairPositions[i * 3 + 2];
+    const cx = Math.floor(x / cell);
+    const cy = Math.floor(y / cell);
+    const cz = Math.floor(z / cell);
+    let best = maxDistance * maxDistance;
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dz = -2; dz <= 2; dz++) {
+          const bucket = grid.get(key(cx + dx, cy + dy, cz + dz));
+          if (!bucket) continue;
+          for (const j of bucket) {
+            const ex = x - scalpPositions[j];
+            const ey = y - scalpPositions[j + 1];
+            const ez = z - scalpPositions[j + 2];
+            const d = ex * ex + ey * ey + ez * ez;
+            if (d < best) best = d;
+          }
+        }
+      }
+    }
+    out[i] = Math.sqrt(best);
+  }
+  return out;
+}
+
+// Bakes the root-to-tip colour into the hair's vertex colours.
+function colorHairByRootDistance(hair, scalp) {
+  const fadeEnd = ROOT_BROWN_UNTIL + ROOT_FADE_LENGTH;
+  const distances = scalp
+    ? distancesToScalp(hair.positions, scalp.positions, fadeEnd)
+    : new Float32Array(hair.positions.length / 3).fill(fadeEnd);
+  for (let i = 0; i < distances.length; i++) {
+    let t = (distances[i] - ROOT_BROWN_UNTIL) / ROOT_FADE_LENGTH;
+    t = Math.min(1, Math.max(0, t));
+    t = t * t * (3 - 2 * t);
+    for (let c = 0; c < 3; c++) {
+      hair.colors[i * 3 + c] = ROOT_COLOR[c] + (HAIR_COLOR[c] - ROOT_COLOR[c]) * t;
+    }
+  }
+}
+
 function buildAnimeHairMeshes(buffer) {
   const { json, bin } = parseGlb(buffer);
   const meshMatrices = collectMeshMatrices(json);
   const hair = buildMesh(json, bin, meshMatrices, HAIR_MESH_PREFIX);
   if (!hair) throw new Error('No hair meshes found in GLB');
+  const scalp = buildMesh(json, bin, meshMatrices, HEAD_MESH_PREFIX);
+  colorHairByRootDistance(hair, scalp);
   const head = buildMesh(json, bin, meshMatrices, HEAD_MESH_PREFIX, HEAD_OCCLUDER_SCALE);
   return { hair, head };
 }
@@ -289,13 +367,12 @@ void main() {
   float spec = pow(max(dot(N, H), 0.0), 22.0);
   float rim = pow(1.0 - max(dot(N, V), 0.0), 2.5);
 
-  // The GLB ships with a neutral 0.5 grey material; lift it into a cool silver that
-  // stays below white so the shading and highlights remain visible on camera.
-  vec3 base = vColor * 1.55 * vec3(0.9, 0.94, 1.0);
-  vec3 color = base * mix(0.44, 0.98, shade);
-  color += vec3(0.55, 0.68, 1.0) * (1.0 - shade) * 0.08;
-  color += vec3(0.95, 0.97, 1.0) * spec * 0.28;
-  color += vec3(0.5, 0.66, 1.0) * rim * 0.22;
+  // Vertex colours hold the baked brown-root to dark-yellow gradient.
+  vec3 base = vColor;
+  vec3 color = base * mix(0.5, 1.08, shade);
+  color += vec3(0.4, 0.2, 0.03) * (1.0 - shade) * 0.06;
+  color += vec3(1.0, 0.9, 0.65) * spec * 0.22;
+  color += vec3(0.9, 0.7, 0.3) * rim * 0.14;
   outColor = vec4(min(color, vec3(1.0)), 1.0);
 }`;
 
