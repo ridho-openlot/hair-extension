@@ -11,6 +11,7 @@
   function cleanupPipeline(state) {
     if (state.cleanedUp) return;
     state.cleanedUp = true;
+    clearInterval(state.keepAttached);
     try {
       if (state.video.parentNode) state.video.parentNode.removeChild(state.video);
       if (state.canvas.parentNode) state.canvas.parentNode.removeChild(state.canvas);
@@ -22,7 +23,8 @@
 
   function buildProcessedStream(sourceStream, sourceVideoTrack) {
     const id = String(++pipelineCounter);
-    const container = document.body || document.documentElement;
+    // Attached to <html>, outside Meet's containers, which Meet re-renders.
+    const container = document.documentElement;
 
     const video = document.createElement('video');
     video.setAttribute('data-camfilter-src', id);
@@ -53,7 +55,18 @@
       outputStream.addTrack(audioTrack);
     }
 
-    const state = { video, canvas, cleanedUp: false };
+    const state = { video, canvas, cleanedUp: false, keepAttached: 0 };
+
+    // A video removed from the page pauses, which would freeze the filtered
+    // camera; put the helper elements back if anything removes them.
+    state.keepAttached = setInterval(() => {
+      if (state.cleanedUp) return;
+      if (!canvas.isConnected) container.appendChild(canvas);
+      if (!video.isConnected) {
+        container.appendChild(video);
+        video.play().catch(() => {});
+      }
+    }, 500);
 
     // Meet inspects and controls the camera track, so proxy those calls to the real camera track.
     try {

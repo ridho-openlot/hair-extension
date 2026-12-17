@@ -33,7 +33,7 @@
 
   function setupProcessor() {
     if (processorIframe) return;
-    const parent = document.body;
+    const parent = document.documentElement;
     if (!parent) return;
     processorOrigin = chrome.runtime.getURL('').replace(/\/$/, '');
     processorIframe = document.createElement('iframe');
@@ -177,36 +177,10 @@
   }
 
   // ---------- UI ----------
-
-  function addControlStyles() {
-    if (document.getElementById('camfilter-control-styles')) return;
-    const style = document.createElement('style');
-    style.id = 'camfilter-control-styles';
-    style.textContent = `
-      #camfilter-control { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; height: 100%; }
-      #camfilter-control .camfilter-btn {
-        position: relative; display: flex; align-items: center; justify-content: center;
-        width: 48px; height: 48px; margin: 0 4px; padding: 0; border: none; border-radius: 50%;
-        background: #3c4043; color: #e8eaed; cursor: pointer; outline: none;
-        transition: background 0.15s ease, box-shadow 0.15s ease;
-      }
-      #camfilter-control .camfilter-btn:hover { background: #4a4d51; }
-      #camfilter-control .camfilter-btn:focus-visible { box-shadow: 0 0 0 2px #8ab4f8; }
-      #camfilter-control .camfilter-btn.camfilter-active {
-        background: #7a5c00; box-shadow: inset 0 0 0 2px #e8c547;
-      }
-      #camfilter-control .camfilter-btn svg { width: 24px; height: 24px; display: block; }
-      #camfilter-control.camfilter-floating {
-        position: fixed; left: 16px; bottom: 16px; z-index: 2147483646; height: auto;
-      }
-      #camfilter-control.camfilter-floating .camfilter-btn { box-shadow: 0 2px 8px rgba(0,0,0,0.4); }
-      #camfilter-control .camfilter-badge {
-        position: absolute; top: 7px; right: 7px; width: 10px; height: 10px;
-        border-radius: 50%; background: #e8c547; display: none;
-      }
-    `;
-    (document.head || document.documentElement).appendChild(style);
-  }
+  // The button, panel and processor frame are attached directly to <html>,
+  // outside Meet's own containers: Meet re-renders those and drops anything it
+  // didn't create. The button floats bottom-left and has its own shadow DOM so
+  // Meet's CSS can't hide or restyle it.
 
   const BUTTON_SVG = `
     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -215,59 +189,35 @@
       <path d="M19.4 3.2l.9 2 2 .9-2 .9-.9 2-.9-2-2-.9 2-.9.9-2z"/>
     </svg>`;
 
-  // Meet keeps hidden copies of controls around (e.g. the lobby's buttons stay in
-  // the page after joining), so only visible elements count.
-  function isVisible(el) {
-    if (!el || !el.isConnected) return false;
-    if (typeof el.checkVisibility === 'function') {
-      return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+  const CONTROL_STYLES = `
+    .camfilter-btn {
+      position: relative; display: flex; align-items: center; justify-content: center;
+      width: 48px; height: 48px; margin: 0; padding: 0; border: none; border-radius: 50%;
+      background: #3c4043; color: #e8eaed; cursor: pointer; outline: none;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+      transition: background 0.15s ease, box-shadow 0.15s ease;
     }
-    return el.getClientRects().length > 0;
-  }
-
-  function labelOf(button) {
-    return button.getAttribute('aria-label') || '';
-  }
-
-  function isOwnControl(el) {
-    return !!controlHost && controlHost.contains(el);
-  }
-
-  function findControlBar() {
-    const buttons = Array.from(document.querySelectorAll('button[aria-label]')).filter(
-      (b) => !isOwnControl(b) && isVisible(b)
-    );
-    if (!buttons.length) return null;
-    const isMediaButton = (b) => /microphone|camera/i.test(labelOf(b));
-    const mediaButtons = buttons.filter(isMediaButton);
-    // In a call the bar has a "Leave call" button; the lobby has none.
-    const leaveBtn = buttons.find((b) => /leave call|leave meeting|^leave\b/i.test(labelOf(b)));
-    const anchor = leaveBtn || mediaButtons[0];
-    if (!anchor) return null;
-
-    let node = anchor;
-    let fallback = null;
-    for (let depth = 0; depth < 12 && node && node.parentElement; depth++) {
-      node = node.parentElement;
-      if (node === document.body || node === document.documentElement) break;
-      const count = node.querySelectorAll('button[aria-label]').length;
-      if (count < 2 || count > 80) continue;
-      const hasMedia = mediaButtons.some((b) => node.contains(b));
-      if (leaveBtn && hasMedia && node.contains(leaveBtn)) return { bar: node, leaveBtn };
-      if (!leaveBtn && hasMedia && count >= 3 && !fallback) fallback = node;
+    .camfilter-btn:hover { background: #4a4d51; }
+    .camfilter-btn:focus-visible { box-shadow: 0 0 0 2px #8ab4f8; }
+    .camfilter-btn.camfilter-active { background: #7a5c00; box-shadow: inset 0 0 0 2px #e8c547, 0 2px 8px rgba(0, 0, 0, 0.45); }
+    .camfilter-btn svg { width: 24px; height: 24px; display: block; }
+    .camfilter-badge {
+      position: absolute; top: 7px; right: 7px; width: 10px; height: 10px;
+      border-radius: 50%; background: #e8c547; display: none;
     }
-    return fallback ? { bar: fallback, leaveBtn: null } : null;
-  }
+  `;
 
   function createControl() {
-    const existing = document.getElementById('camfilter-control');
-    if (existing && existing !== controlHost) existing.remove();
     if (controlHost) return;
-
-    addControlStyles();
-
     controlHost = document.createElement('div');
     controlHost.id = 'camfilter-control';
+    // Above Meet's bottom control bar, on the left.
+    controlHost.style.cssText =
+      'all:initial;display:block;position:fixed;left:16px;bottom:96px;z-index:2147483647;';
+    const root = controlHost.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = CONTROL_STYLES;
+    root.appendChild(style);
 
     buttonEl = document.createElement('button');
     buttonEl.type = 'button';
@@ -286,64 +236,26 @@
       event.stopPropagation();
       togglePanel();
     });
-
-    controlHost.appendChild(buttonEl);
+    root.appendChild(buttonEl);
   }
 
-  // Places the button in Meet's control bar (just before "Leave call" when there is one).
-  function mountControl(barInfo) {
-    createControl();
-    controlHost.classList.remove('camfilter-floating');
-    const { bar, leaveBtn } = barInfo;
-    let before = null;
-    if (leaveBtn) {
-      let child = leaveBtn;
-      while (child.parentElement && child.parentElement !== bar) child = child.parentElement;
-      if (child.parentElement === bar) before = child;
-    }
-    if (controlHost.parentElement !== bar || controlHost.nextSibling !== before) {
-      bar.insertBefore(controlHost, before);
-    }
-    mountedBar = bar;
-    updateUiState();
-    if (panelOpen) positionPanel();
-  }
-
-  // If no control bar can be found, keep the button reachable in a corner.
-  function mountFloating() {
-    createControl();
-    controlHost.classList.add('camfilter-floating');
-    if (controlHost.parentElement !== document.body) document.body.appendChild(controlHost);
-    mountedBar = null;
-    updateUiState();
-  }
-
-  let mountedBar = null;
-  let missingSince = 0;
-  const FLOATING_AFTER_MS = 3000;
-
+  // Puts our elements back under <html> if anything removed them.
   function ensureControl() {
-    if (!document.body) return;
-    const inVisibleBar =
-      controlHost && mountedBar && mountedBar.contains(controlHost) && isVisible(controlHost);
-    if (inVisibleBar) {
-      // Stay put unless we are in the lobby's bar and a call bar (with Leave) has appeared.
-      const barInfo = findControlBar();
-      if (barInfo && barInfo.leaveBtn && barInfo.bar !== mountedBar) mountControl(barInfo);
-      missingSince = 0;
-      return;
+    const rootEl = document.documentElement;
+    if (!rootEl) return;
+    createControl();
+    if (controlHost.parentNode !== rootEl) {
+      rootEl.appendChild(controlHost);
+      updateUiState();
     }
-
-    const barInfo = findControlBar();
-    if (barInfo) {
-      mountControl(barInfo);
-      missingSince = 0;
-      return;
+    if (panelHost && panelHost.parentNode !== rootEl) rootEl.appendChild(panelHost);
+    if (processorIframe && !processorIframe.isConnected) {
+      // Re-attaching reloads the processor; it reports ready again when done.
+      processorReady = false;
+      framePending = false;
+      rootEl.appendChild(processorIframe);
+      updateUiState();
     }
-
-    if (!missingSince) missingSince = performance.now();
-    const isFloating = controlHost && controlHost.classList.contains('camfilter-floating');
-    if (!isFloating && performance.now() - missingSince > FLOATING_AFTER_MS) mountFloating();
   }
 
   let ensureTimer = null;
@@ -352,7 +264,7 @@
     ensureTimer = setTimeout(() => {
       ensureTimer = null;
       ensureControl();
-    }, 200);
+    }, 100);
   }
 
   function createPanel() {
@@ -427,7 +339,7 @@
         </div>
       </div>
     `;
-    (document.body || document.documentElement).appendChild(panelHost);
+    document.documentElement.appendChild(panelHost);
 
     panelEl = panelRoot.querySelector('.panel');
     statusTextEl = panelRoot.querySelector('.status-text');
@@ -564,8 +476,9 @@
 
   const startUi = () => {
     ensureControl();
+    // Only <html>'s direct children matter now, which keeps this observer cheap.
     const observer = new MutationObserver(scheduleEnsureControl);
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    observer.observe(document.documentElement, { childList: true });
     setInterval(ensureControl, 1000);
   };
 
