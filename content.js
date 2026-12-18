@@ -5,7 +5,11 @@
   let activeHair = 'none';
   let processorReady = false;
   let processorError = null;
-  let animeAvailable = true;
+  let spikyAvailable = true;
+  // Hair styles the processor knows; anything else stored (e.g. the removed
+  // anime style) counts as no filter.
+  const HAIR_STYLES = ['harry', 'newdye', 'new3d'];
+  const STYLE_NAMES = { harry: 'Harry Hair', newdye: 'New (dyed)', new3d: 'New 3D' };
   let framePending = false;
   let framePendingSince = 0;
   let frameSeq = 0;
@@ -26,7 +30,7 @@
   const attachedVideos = new WeakSet();
 
   function isEnabled() {
-    return activeHair === 'harry' || activeHair === 'anime';
+    return HAIR_STYLES.includes(activeHair);
   }
 
   // ---------- Processor iframe ----------
@@ -53,7 +57,7 @@
 
     if (data.type === 'camfilter:ready') {
       processorReady = true;
-      animeAvailable = data.hasAnime !== false;
+      spikyAvailable = data.hasSpiky !== false;
       processorError = null;
       updateUiState();
       return;
@@ -309,7 +313,6 @@
         .filter-row[aria-checked="true"] .switch::after {
           transform: translateX(18px); background: #ffe08a;
         }
-        .credit { font-size: 10px; color: #70757a; margin: -2px 2px 10px; text-align: right; }
         .status {
           display: flex; align-items: center; gap: 6px; margin-top: 4px;
           font-size: 12px; color: #9aa0a6;
@@ -325,14 +328,20 @@
           </span>
           <span class="switch"></span>
         </button>
-        <button type="button" class="filter-row" data-hair="anime" role="switch" aria-checked="false">
+        <button type="button" class="filter-row" data-hair="newdye" role="switch" aria-checked="false">
           <span>
-            <div class="filter-name">Anime Hair 19</div>
-            <div class="filter-desc">Adds a 3D dark-yellow anime hairstyle with brown roots</div>
+            <div class="filter-name">New (dyed)</div>
+            <div class="filter-desc">Bleaches your real hair yellow with dark roots</div>
           </span>
           <span class="switch"></span>
         </button>
-        <div class="credit">Anime Hair 19 by neutralize · CC BY 4.0</div>
+        <button type="button" class="filter-row" data-hair="new3d" role="switch" aria-checked="false">
+          <span>
+            <div class="filter-name">New 3D</div>
+            <div class="filter-desc">Short spiky 3D bleached hair with dark roots</div>
+          </span>
+          <span class="switch"></span>
+        </button>
         <div class="status">
           <span class="status-dot"></span>
           <span class="status-text">Loading hair detection…</span>
@@ -439,14 +448,11 @@
     } else if (!processorReady) {
       statusTextEl.textContent = 'Loading hair detection…';
       statusDotEl.style.background = '#fdd663';
-    } else if (activeHair === 'harry') {
-      statusTextEl.textContent = 'Harry Hair active';
-      statusDotEl.style.background = '#81c995';
-    } else if (activeHair === 'anime' && !animeAvailable) {
-      statusTextEl.textContent = 'Anime hair model failed to load';
-      statusDotEl.style.background = '#f28b82';
-    } else if (activeHair === 'anime') {
-      statusTextEl.textContent = 'Anime Hair 19 active';
+    } else if (activeHair === 'new3d' && !spikyAvailable) {
+      statusTextEl.textContent = '3D hair unavailable; showing dyed hair only';
+      statusDotEl.style.background = '#fdd663';
+    } else if (isEnabled()) {
+      statusTextEl.textContent = `${STYLE_NAMES[activeHair]} active`;
       statusDotEl.style.background = '#81c995';
     } else {
       statusTextEl.textContent = 'Ready';
@@ -458,7 +464,7 @@
 
   chrome.storage.local.get({ [STYLE_KEY]: null, [FILTER_KEY]: false }, (result) => {
     let style = result[STYLE_KEY];
-    if (style !== 'harry' && style !== 'anime' && style !== 'none') {
+    if (!HAIR_STYLES.includes(style) && style !== 'none') {
       style = result[FILTER_KEY] ? 'harry' : 'none';
     }
     activeHair = style;
@@ -468,7 +474,7 @@
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local' || !changes[STYLE_KEY]) return;
     const style = changes[STYLE_KEY].newValue;
-    activeHair = style === 'harry' || style === 'anime' ? style : 'none';
+    activeHair = HAIR_STYLES.includes(style) ? style : 'none';
     updateUiState();
   });
 

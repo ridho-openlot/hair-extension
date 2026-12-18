@@ -18,6 +18,12 @@ uniform sampler2D uHairMask;
 uniform sampler2D uOccluderMask;
 uniform sampler2D uHairLayer;
 uniform sampler2D uPalette;
+uniform sampler2D uOverlay;
+uniform float uHasOverlay;
+uniform float uToneGain;
+uniform float uRoot;
+uniform vec3 uRootColor;
+uniform float uRootRadius;
 uniform vec2 uSize;
 uniform vec2 uMaskTexel;
 uniform float uRecolor;
@@ -46,8 +52,24 @@ void main() {
   if (uRecolor > 0.0) {
     float hair = softMask(uHairMask, uv);
     float luminance = dot(color, vec3(0.299, 0.587, 0.114));
+    // uToneGain > 1 lifts dark hair into the bright part of the palette (bleaching).
+    // 1 - (1 - t)^gain: lifts dark hair ~gain times, but light hair keeps its texture.
     float t = clamp((luminance - 0.05) / 0.78, 0.0, 1.0);
+    t = 1.0 - pow(1.0 - t, uToneGain);
     vec3 tint = texture(uPalette, vec2(t * (255.0 / 256.0) + 0.5 / 256.0, 0.5)).rgb;
+    if (uRoot > 0.0) {
+      // Grown-out roots: hair close to the face/skin (the hairline) stays dark.
+      float nearOuter = 0.0;
+      float nearInner = 0.0;
+      for (int i = 0; i < 8; i++) {
+        float a = float(i) * 0.7853982;
+        vec2 dir = vec2(cos(a), sin(a)) * uMaskTexel;
+        nearOuter = max(nearOuter, texture(uOccluderMask, uv + dir * uRootRadius).r);
+        nearInner = max(nearInner, texture(uOccluderMask, uv + dir * uRootRadius * 0.5).r);
+      }
+      float root = clamp(nearOuter * 0.45 + nearInner * 0.55, 0.0, 1.0);
+      tint = mix(tint, uRootColor * (0.75 + 0.6 * t), root * uRoot);
+    }
     color = mix(color, tint, hair * uRecolor);
   }
 
@@ -55,6 +77,12 @@ void main() {
     vec4 layer = texture(uHairLayer, uv) * uLayerOpacity; // premultiplied
     if (uOcclude > 0.5) layer *= 1.0 - softMask(uOccluderMask, uv);
     color = layer.rgb + color * (1.0 - layer.a);
+  }
+
+  if (uHasOverlay > 0.5) {
+    // Drawn over everything, face included (e.g. a fringe over the forehead).
+    vec4 over = texture(uOverlay, uv) * uLayerOpacity;
+    color = over.rgb + color * (1.0 - over.a);
   }
 
   outColor = vec4(color, 1.0);
@@ -101,6 +129,7 @@ export class FrameCompositor {
     for (const name of [
       'uFrame', 'uHairMask', 'uOccluderMask', 'uHairLayer', 'uPalette', 'uSize',
       'uMaskTexel', 'uRecolor', 'uLayerOpacity', 'uOcclude', 'uHasLayer',
+      'uOverlay', 'uHasOverlay', 'uToneGain', 'uRoot', 'uRootColor', 'uRootRadius',
     ]) {
       this.uniforms[name] = gl.getUniformLocation(program, name);
     }
@@ -110,6 +139,7 @@ export class FrameCompositor {
     this.hairMaskTexture = this.createTexture();
     this.occluderMaskTexture = this.createTexture();
     this.layerTexture = this.createTexture();
+    this.overlayTexture = this.createTexture();
     this.paletteTextures = new Map();
 
     // 1x1 black mask for frames without segmentation.
@@ -165,9 +195,28 @@ export class FrameCompositor {
    * recolor: 0..1 tint strength for real hair, palette: t -> [r, g, b].
    * layer: canvas with premultiplied 3D hair, or null. layerOpacity: 0..1.
    * occlude: cut the layer away where the face/skin mask is.
+   * overlay: optional second premultiplied canvas drawn on top, never cut away.
+   * toneGain: >1 brightens dark hair before the palette lookup (bleach look).
+   * root: 0..1 strength of dark roots next to the face; rootColor [r, g, b] 0..1;
+   * rootRadius: how far (in mask pixels) from the face the roots reach.
    * Returns an ImageBitmap of the finished frame.
    */
-  render({ frame, width, height, masks, recolor, palette, layer, layerOpacity, occlude }) {
+  render({
+    frame,
+    width,
+    height,
+    masks,
+    recolor,
+    palette,
+    layer,
+    layerOpacity,
+    occlude,
+    overlay = null,
+    toneGain = 1,
+    root = 0,
+    rootColor = [0, 0, 0],
+    rootRadius = 5,
+  }) {
     const gl = this.gl;
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
@@ -205,11 +254,24 @@ export class FrameCompositor {
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     }
 
+    if (overlay) {
+      gl.bindTexture(gl.TEXTURE_2D, this.overlayTexture);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, overlay);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    }
+
     this.bind(0, this.frameTexture, 'uFrame');
     this.bind(1, hairMask, 'uHairMask');
     this.bind(2, occluderMask, 'uOccluderMask');
     this.bind(3, layer ? this.layerTexture : this.emptyMask, 'uHairLayer');
     this.bind(4, this.paletteTexture(palette), 'uPalette');
+    this.bind(5, overlay ? this.overlayTexture : this.emptyMask, 'uOverlay');
+    gl.uniform1f(this.uniforms.uHasOverlay, overlay ? 1 : 0);
+    gl.uniform1f(this.uniforms.uToneGain, toneGain);
+    gl.uniform1f(this.uniforms.uRoot, masks ? root : 0);
+    gl.uniform3f(this.uniforms.uRootColor, rootColor[0], rootColor[1], rootColor[2]);
+    gl.uniform1f(this.uniforms.uRootRadius, rootRadius);
     gl.uniform2f(this.uniforms.uSize, width, height);
     gl.uniform1f(this.uniforms.uRecolor, masks ? recolor : 0);
     gl.uniform1f(this.uniforms.uLayerOpacity, layerOpacity);

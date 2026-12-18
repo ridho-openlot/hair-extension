@@ -1,6 +1,6 @@
 import { FilesetResolver, ImageSegmenter, FaceLandmarker } from './vendor/vision_bundle.mjs';
 import { Hair3DRenderer, measureHeadPose, PoseSmoother } from './hair3d.js';
-import { AnimeHair3DRenderer } from './animeHair3d.js';
+import { SpikyHair3DRenderer } from './spikyHair3d.js';
 import { FrameCompositor } from './compositor.js';
 
 const SEG_MAX_DIM = 320;
@@ -26,7 +26,7 @@ const blurCtx = blurCanvas.getContext('2d');
 let segmenter = null;
 let faceLandmarker = null;
 let hairRenderer = null;
-let animeRenderer = null;
+let spikyRenderer = null;
 let compositor = null;
 let hairCategoryIndex = 1;
 let occluderCategories = new Set([3]);
@@ -134,11 +134,9 @@ async function init() {
   }
 
   try {
-    animeRenderer = await AnimeHair3DRenderer.create(
-      new URL('./assets/anime_hair_19.glb', import.meta.url).href
-    );
+    spikyRenderer = new SpikyHair3DRenderer();
   } catch (error) {
-    console.warn('[Cam Filter] Anime hair renderer unavailable.', error);
+    console.warn('[Cam Filter] Spiky 3D hair renderer unavailable.', error);
   }
 
   try {
@@ -151,7 +149,7 @@ async function init() {
     {
       type: 'camfilter:ready',
       has3d: !!hairRenderer,
-      hasAnime: !!animeRenderer,
+      hasSpiky: !!spikyRenderer,
       hasGpuCompositing: !!compositor,
     },
     '*'
@@ -238,11 +236,35 @@ function segmentMasks(segBitmap, timestamp) {
   });
 }
 
-// Gold tones for real hair peeking out under the anime wig. Dark hair is lifted
-// into mid-gold so it doesn't show as a dark fringe around the wig.
-function wigUnderlayColor(t) {
-  return paletteColor(0.4 + 0.6 * t);
+// "New" styles: bleached blonde. Dark hair is first brightened by BLEACH_TONE_GAIN
+// so it lands in the yellow part of this palette; shadows stay golden brown.
+const BLEACH_TONE_GAIN = 2.6;
+const BLEACH_STOPS = [
+  [0, [92, 66, 30]],
+  [0.3, [176, 134, 54]],
+  [0.65, [226, 190, 98]],
+  [1, [242, 216, 132]],
+];
+function bleachPalette(t) {
+  for (let i = 1; i < BLEACH_STOPS.length; i++) {
+    const [t1, c1] = BLEACH_STOPS[i];
+    if (t <= t1 || i === BLEACH_STOPS.length - 1) {
+      const [t0, c0] = BLEACH_STOPS[i - 1];
+      const u = Math.min(1, Math.max(0, (t - t0) / (t1 - t0)));
+      return [c0[0] + (c1[0] - c0[0]) * u, c0[1] + (c1[1] - c0[1]) * u, c0[2] + (c1[2] - c0[2]) * u];
+    }
+  }
+  return BLEACH_STOPS[BLEACH_STOPS.length - 1][1];
 }
+// Same palette with the tone gain applied, for the CPU fallback path.
+function bleachPaletteWithGain(t) {
+  return bleachPalette(1 - Math.pow(1 - t, BLEACH_TONE_GAIN));
+}
+const DYE_STRENGTH = 0.92;
+// Dark grown-out roots next to the face (GPU path only).
+const ROOT_STRENGTH = 0.85;
+const ROOT_COLOR = [0.22, 0.15, 0.07];
+const ROOT_RADIUS_MASK_PX = 5; // ~1 cm at a normal webcam distance
 
 function paletteColor(t) {
   if (t < 0.35) {
@@ -303,9 +325,11 @@ function drawMaskToAlphaCanvas(mask, width, height) {
   alphaCtx.drawImage(blurCanvas, 0, 0, width, height);
 }
 
-function composite3DHair(width, height, glCanvas, occluders) {
+function composite3DHair(width, height, glCanvas, occluders, opacity = 1) {
+  frameCtx.globalAlpha = opacity;
   if (!occluders) {
     frameCtx.drawImage(glCanvas, 0, 0, width, height);
+    frameCtx.globalAlpha = 1;
     return;
   }
   drawMaskToAlphaCanvas(
@@ -324,54 +348,117 @@ function composite3DHair(width, height, glCanvas, occluders) {
   overlayCtx.globalCompositeOperation = 'source-over';
 
   frameCtx.drawImage(overlayCanvas, 0, 0, width, height);
+  frameCtx.globalAlpha = 1;
+}
+
+const STYLES = new Set(['harry', 'newdye', 'new3d']);
+
+// Decides how a frame should look for a style: how to recolour the real hair,
+// and which 3D layers to draw. Used by both the GPU and the CPU path.
+function planLook(style, width, height, pose, hairOpacity) {
+  const look = {
+    recolor: 0,
+    palette: paletteColor,
+    toneGain: 1,
+    root: 0,
+    layer: null,
+    overlay: null,
+    layerOpacity: 1,
+    occlude: false,
+  };
+
+  if (style === 'newdye') {
+    // Dye only: bleach the real hair, keep its shape, dark roots at the hairline.
+    Object.assign(look, {
+      recolor: DYE_STRENGTH,
+      palette: bleachPalette,
+      toneGain: BLEACH_TONE_GAIN,
+      root: ROOT_STRENGTH,
+    });
+    return look;
+  }
+
+  if (style === 'new3d') {
+    // Bleach the real hair too, so any of it showing around the wig matches.
+    Object.assign(look, {
+      recolor: UNDERLAY_BLEND_STRENGTH,
+      palette: bleachPalette,
+      toneGain: BLEACH_TONE_GAIN,
+      root: ROOT_STRENGTH,
+    });
+    if (pose && spikyRenderer) {
+      try {
+        const layers = spikyRenderer.render(width, height, pose);
+        look.layer = layers.main;
+        look.overlay = layers.fringe;
+        look.layerOpacity = hairOpacity;
+        look.occlude = true;
+      } catch (error) {
+        console.warn('[Cam Filter] Spiky 3D hair rendering failed.', error);
+      }
+    }
+    return look;
+  }
+
+  // Harry Hair: gold recolour that eases off as the 3D curls fade in.
+  look.recolor = FULL_BLEND_STRENGTH + (UNDERLAY_BLEND_STRENGTH - FULL_BLEND_STRENGTH) * hairOpacity;
+  if (pose && hairRenderer) {
+    try {
+      look.layer = hairRenderer.render(width, height, pose, hairOpacity);
+      look.occlude = true;
+    } catch (error) {
+      console.warn('[Cam Filter] 3D hair rendering failed; using color filter.', error);
+    }
+  }
+  return look;
 }
 
 // Default path: recolouring and layering happen in one GPU pass (compositor.js).
-// The CPU path below is only a fallback for when WebGL2 is unavailable or fails.
-function composeOnGpu(frame, width, height, masks, useAnime, pose, hairOpacity) {
-  let recolor = 0;
-  let palette = paletteColor;
-  let layer = null;
-  let layerOpacity = 1;
-  let occlude = false;
-
-  if (useAnime) {
-    if (pose && animeRenderer) {
-      recolor = UNDERLAY_BLEND_STRENGTH * hairOpacity;
-      palette = wigUnderlayColor;
-      try {
-        layer = animeRenderer.render(width, height, pose);
-        layerOpacity = hairOpacity;
-      } catch (error) {
-        console.warn('[Cam Filter] Anime hair rendering failed.', error);
-      }
-    }
-  } else {
-    recolor = FULL_BLEND_STRENGTH + (UNDERLAY_BLEND_STRENGTH - FULL_BLEND_STRENGTH) * hairOpacity;
-    if (pose && hairRenderer) {
-      try {
-        layer = hairRenderer.render(width, height, pose, hairOpacity);
-        occlude = true;
-      } catch (error) {
-        console.warn('[Cam Filter] 3D hair rendering failed; using color filter.', error);
-      }
-    }
-  }
-
+function composeOnGpu(frame, width, height, masks, look) {
   return compositor.render({
     frame,
     width,
     height,
     masks,
-    recolor,
-    palette,
-    layer,
-    layerOpacity,
-    occlude,
+    recolor: look.recolor,
+    palette: look.palette,
+    layer: look.layer,
+    layerOpacity: look.layerOpacity,
+    occlude: look.occlude,
+    overlay: look.overlay,
+    toneGain: look.toneGain,
+    root: look.root,
+    rootColor: ROOT_COLOR,
+    rootRadius: ROOT_RADIUS_MASK_PX,
   });
 }
 
-async function processFrame(bitmap, hairStyle) {
+// Fallback when WebGL2 compositing is unavailable (slower; no root darkening).
+function composeOnCpu(bitmap, width, height, masks, look) {
+  resizeCanvas(frameCanvas, width, height);
+  frameCtx.globalCompositeOperation = 'source-over';
+  frameCtx.globalAlpha = 1;
+  frameCtx.drawImage(bitmap, 0, 0, width, height);
+
+  if (masks && look.recolor > 0) {
+    const palette = look.palette === bleachPalette ? bleachPaletteWithGain : look.palette;
+    applyHairColor(
+      width,
+      height,
+      { width: masks.width, height: masks.height, alpha: masks.hair },
+      look.recolor,
+      palette
+    );
+  }
+  if (look.layer) {
+    if (look.occlude) composite3DHair(width, height, look.layer, masks, look.layerOpacity);
+    else composite3DHair(width, height, look.layer, null, look.layerOpacity);
+  }
+  if (look.overlay) composite3DHair(width, height, look.overlay, null, look.layerOpacity);
+  return frameCanvas.transferToImageBitmap();
+}
+
+async function processFrame(bitmap, style) {
   const width = bitmap.width;
   const height = bitmap.height;
   const scale = Math.min(1, SEG_MAX_DIM / Math.max(width, height));
@@ -383,13 +470,15 @@ async function processFrame(bitmap, hairStyle) {
     resizeQuality: 'medium',
   });
 
+  // The dye-only style needs no head tracking.
+  const needsPose = style !== 'newdye';
   lastTimestamp = Math.max(lastTimestamp + 1, performance.now());
   const timestamp = lastTimestamp;
   let masks = null;
   let faceLandmarks = null;
   try {
     masks = await segmentMasks(segBitmap, timestamp);
-    if (faceLandmarker) {
+    if (faceLandmarker && needsPose) {
       try {
         const faceResult = faceLandmarker.detectForVideo(segBitmap, timestamp);
         faceLandmarks = faceResult?.faceLandmarks?.[0] || null;
@@ -401,14 +490,11 @@ async function processFrame(bitmap, hairStyle) {
     segBitmap.close();
   }
 
-  const useAnime = hairStyle === 'anime';
-  const renderer = useAnime ? animeRenderer : hairRenderer;
-
-  // Smoothed pose (shared by both hair styles); when the face is briefly lost the
+  // Smoothed pose (shared by the 3D styles); when the face is briefly lost the
   // last pose is held and the hair fades out.
   let pose = null;
   let hairOpacity = 0;
-  if (renderer) {
+  if (needsPose) {
     let raw = null;
     try {
       raw = faceLandmarks ? measureHeadPose(faceLandmarks, width, height) : null;
@@ -422,9 +508,11 @@ async function processFrame(bitmap, hairStyle) {
     }
   }
 
+  const look = planLook(style, width, height, pose, hairOpacity);
+
   if (compositor) {
     try {
-      const output = composeOnGpu(bitmap, width, height, masks, useAnime, pose, hairOpacity);
+      const output = composeOnGpu(bitmap, width, height, masks, look);
       bitmap.close();
       return output;
     } catch (error) {
@@ -432,67 +520,11 @@ async function processFrame(bitmap, hairStyle) {
     }
   }
 
-  resizeCanvas(frameCanvas, width, height);
-  frameCtx.globalCompositeOperation = 'source-over';
-  frameCtx.globalAlpha = 1;
-  frameCtx.drawImage(bitmap, 0, 0, width, height);
-  bitmap.close();
-
-  if (useAnime) {
-    // Without a tracked face there is no wig to draw; leave the frame untouched
-    // rather than flashing the gold Harry Hair tint.
-    if (pose && animeRenderer) {
-      if (masks) {
-        // Tint real hair gold so strands outside the wig match it.
-        applyHairColor(
-          width,
-          height,
-          { width: masks.width, height: masks.height, alpha: masks.hair },
-          UNDERLAY_BLEND_STRENGTH * hairOpacity,
-          wigUnderlayColor
-        );
-      }
-      try {
-        const glCanvas = animeRenderer.render(width, height, pose);
-        frameCtx.globalAlpha = hairOpacity;
-        frameCtx.drawImage(glCanvas, 0, 0, width, height);
-      } catch (error) {
-        console.warn('[Cam Filter] Anime hair rendering failed.', error);
-      } finally {
-        frameCtx.globalAlpha = 1;
-      }
-    }
-    return frameCanvas.transferToImageBitmap();
+  try {
+    return composeOnCpu(bitmap, width, height, masks, look);
+  } finally {
+    bitmap.close();
   }
-
-  if (masks) {
-    applyHairColor(
-      width,
-      height,
-      { width: masks.width, height: masks.height, alpha: masks.hair },
-      // Blend toward the underlay strength as the 3D hair fades in.
-      FULL_BLEND_STRENGTH + (UNDERLAY_BLEND_STRENGTH - FULL_BLEND_STRENGTH) * hairOpacity
-    );
-  }
-
-  if (pose) {
-    try {
-      const glCanvas = hairRenderer.render(width, height, pose, hairOpacity);
-      composite3DHair(width, height, glCanvas, masks);
-    } catch (error) {
-      console.warn('[Cam Filter] 3D hair rendering failed; using color filter.', error);
-      if (masks) {
-        applyHairColor(
-          width,
-          height,
-          { width: masks.width, height: masks.height, alpha: masks.hair },
-          0.35
-        );
-      }
-    }
-  }
-
-  return frameCanvas.transferToImageBitmap();
 }
 
 window.addEventListener('message', async (event) => {
@@ -511,8 +543,8 @@ window.addEventListener('message', async (event) => {
   }
 
   try {
-    const hairStyle = data.hair === 'anime' ? 'anime' : 'harry';
-    const output = await processFrame(bitmap, hairStyle);
+    const style = STYLES.has(data.hair) ? data.hair : 'harry';
+    const output = await processFrame(bitmap, style);
     parent.postMessage({ type: 'camfilter:result', seq, bitmap: output }, '*', [output]);
   } catch (error) {
     parent.postMessage(
